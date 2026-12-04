@@ -254,10 +254,12 @@ final class SessionScanner {
                 title = self.title(sid: sid, url: t, tail: tail)
                 agentRows = agents(transcript: t, now: now)
             }
+            let status = o["status"] as? String ?? "?"
+            if status != "busy" && title.isEmpty && activity.isEmpty && agentRows.isEmpty { continue }
             rows.append(SessionRow(id: "\(pid)-\(sid)",
                                    name: o["name"] as? String ?? (cwd as NSString).lastPathComponent,
                                    project: (cwd as NSString).lastPathComponent,
-                                   status: o["status"] as? String ?? "?",
+                                   status: status,
                                    title: title,
                                    activity: activity,
                                    updated: updated,

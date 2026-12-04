@@ -411,6 +411,8 @@ class SessionScanner:
                     updated = max(updated, date)
                 title = self.title(sid, path, tail)
                 agents = self.agents(path, now)
+            if o.get("status") != "busy" and not (title or activity or agents):
+                continue
             rows.append({
                 "project": os.path.basename(cwd) or o.get("name", "?"),
                 "status": o.get("status", "?"),
