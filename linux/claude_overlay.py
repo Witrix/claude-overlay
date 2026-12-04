@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import json
 import os
+import signal
+import subprocess
 import sys
 import threading
 import time
@@ -21,6 +23,11 @@ QUOTA_LABELS = {
     "seven_day_sonnet": "Semaine Sonnet",
     "seven_day_oauth_apps": "Semaine apps",
 }
+QUOTA_INTERVAL = 300
+PLACEHOLDER_QUOTAS = [
+    {"id": "five_hour", "label": "Session 5 h", "pct": -1, "resets_at": None},
+    {"id": "seven_day", "label": "Semaine", "pct": -1, "resets_at": None},
+]
 QUOTA_ORDER = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
 
 
@@ -278,6 +285,7 @@ class SessionScanner:
                 "activity": activity,
                 "updated": updated,
                 "tokens5h": ledger.total(now - 5 * 3600, sid),
+                "pid": pid,
                 "agents": agents,
             })
         return sorted(rows, key=lambda r: (r["status"] != "busy", -r["updated"]))
@@ -298,7 +306,7 @@ class QuotaFetcher:
         if not self.token:
             self.token = self.read_token()
         if not self.token:
-            return None, "Token Claude introuvable (~/.claude/.credentials.json)"
+            return None, "Token Claude introuvable (~/.claude/.credentials.json)", None
         req = urllib.request.Request(
             "https://api.anthropic.com/api/oauth/usage",
             headers={
@@ -314,9 +322,14 @@ class QuotaFetcher:
             if e.code == 401 and retry:
                 self.token = None
                 return self.fetch(retry=False)
-            return None, f"Quota indisponible (HTTP {e.code})"
+            retry_after = e.headers.get("Retry-After") if e.headers else None
+            try:
+                retry_after = float(retry_after) if retry_after else None
+            except ValueError:
+                retry_after = None
+            return None, "limite d'appels atteinte" if e.code == 429 else f"HTTP {e.code}", retry_after
         except (urllib.error.URLError, OSError, ValueError) as e:
-            return None, f"Quota indisponible ({e})"
+            return None, str(e), None
         rows = []
         for k, v in o.items():
             if not isinstance(v, dict) or not isinstance(v.get("utilization"), (int, float)):
@@ -328,7 +341,7 @@ class QuotaFetcher:
                 "resets_at": parse_date(v.get("resets_at")),
             })
         rows.sort(key=lambda r: (QUOTA_ORDER.index(r["id"]) if r["id"] in QUOTA_ORDER else 99, r["id"]))
-        return rows, None
+        return rows, None, None
 
 
 def fmt_tokens(n):
@@ -376,7 +389,7 @@ def dump():
         for a in s["agents"]:
             print(f"   ↳ {a['label']} [{a['kind']}] {a['activity']}")
     if "--quota" in sys.argv:
-        rows, err = QuotaFetcher().fetch()
+        rows, err, _ = QuotaFetcher().fetch()
         for r in rows or []:
             print(f"quota {r['label']}: {r['pct']:.0f} % {fmt_reset(r['resets_at'], now)}")
         if err:
@@ -433,7 +446,14 @@ def run_gui():
             self.quotas = QuotaFetcher()
             self.quota_rows = []
             self.quota_error = None
-            self.last_quota = 0
+            self.quota_updated = None
+            self.next_quota = 0
+            self.quota_backoff = 0
+            cached = self.config.get("quota_cache") or {}
+            if cached.get("updated") and time.time() - cached["updated"] < 6 * 3600:
+                self.quota_rows = cached.get("rows") or []
+                self.quota_updated = cached["updated"]
+                self.next_quota = cached["updated"] + QUOTA_INTERVAL
             self.sessions = []
 
             provider = Gtk.CssProvider()
@@ -483,6 +503,7 @@ def run_gui():
             self.menu = Gtk.Menu()
             for label, cb in (("Réduire / déplier", self.toggle_collapsed),
                               ("Rafraîchir les quotas", self.refresh_quota),
+                              ("Mettre à jour depuis GitHub", self.update_from_github),
                               ("Quitter", lambda *_: Gtk.main_quit())):
                 item = Gtk.MenuItem(label=label)
                 item.connect("activate", cb)
@@ -491,6 +512,7 @@ def run_gui():
 
             self.win.show_all()
             self.tick()
+            self.update_from_github(silent=True)
             GLib.timeout_add(1500, self.tick)
 
         def load_config(self):
@@ -526,25 +548,83 @@ def run_gui():
             self.save_config()
             self.render()
 
-        def refresh_quota(self, *_):
-            self.last_quota = 0
+        def confirm_stop(self, s):
+            dialog = Gtk.MessageDialog(
+                transient_for=self.win,
+                message_type=Gtk.MessageType.WARNING,
+                buttons=Gtk.ButtonsType.OK_CANCEL,
+                text=f"Arrêter la session {s['project']} ?",
+            )
+            dialog.format_secondary_text(f"Le processus Claude Code (pid {s['pid']}) et ses agents seront arrêtés.")
+            answer = dialog.run()
+            dialog.destroy()
+            if answer != Gtk.ResponseType.OK:
+                return
+            try:
+                os.kill(s["pid"], signal.SIGTERM)
+            except OSError as e:
+                self.show_message(Gtk.MessageType.ERROR, "Impossible d'arrêter la session", str(e))
             self.tick()
 
-        def quota_done(self, rows, err):
+        def show_message(self, kind, title, text):
+            dialog = Gtk.MessageDialog(transient_for=self.win, message_type=kind, buttons=Gtk.ButtonsType.OK, text=title)
+            dialog.format_secondary_text(text)
+            dialog.run()
+            dialog.destroy()
+
+        def update_from_github(self, *_, silent=False):
+            repo = Path(__file__).resolve().parent.parent
+
+            def git(*args):
+                return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+
+            def work():
+                before = git("rev-parse", "HEAD").stdout.strip()
+                pull = git("-c", "pull.rebase=false", "pull", "--ff-only")
+                after = git("rev-parse", "HEAD").stdout.strip()
+                GLib.idle_add(self.update_done, pull.returncode == 0, before != after, (pull.stdout + pull.stderr)[-1500:], silent)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def update_done(self, ok, changed, output, silent):
+            if ok and changed:
+                os.execv(sys.executable, [sys.executable, *sys.argv])
+            if silent:
+                return False
+            if ok:
+                self.show_message(Gtk.MessageType.INFO, "Déjà à jour", "Aucune nouveauté sur GitHub.")
+            else:
+                self.show_message(Gtk.MessageType.ERROR, "Échec de la mise à jour", output)
+            return False
+
+        def refresh_quota(self, *_):
+            self.next_quota = 0
+            self.tick()
+
+        def quota_done(self, rows, err, retry_after):
+            now = time.time()
             if rows is not None:
                 self.quota_rows = rows
+                self.quota_updated = now
+                self.quota_backoff = 0
+                self.next_quota = now + QUOTA_INTERVAL
+                self.config["quota_cache"] = {"rows": rows, "updated": now}
+                self.save_config()
+            else:
+                self.quota_backoff = min(max(self.quota_backoff * 2, QUOTA_INTERVAL), 900)
+                self.next_quota = now + max(retry_after or 0, self.quota_backoff)
             self.quota_error = err
             self.render()
             return False
 
         def tick(self):
             now = time.time()
-            if now - self.last_quota > 60:
-                self.last_quota = now
+            if now >= self.next_quota:
+                self.next_quota = now + 3600
 
                 def work():
-                    rows, err = self.quotas.fetch()
-                    GLib.idle_add(self.quota_done, rows, err)
+                    rows, err, retry_after = self.quotas.fetch()
+                    GLib.idle_add(self.quota_done, rows, err, retry_after)
 
                 threading.Thread(target=work, daemon=True).start()
             self.ledger.scan()
@@ -588,14 +668,16 @@ def run_gui():
             self.root.pack_start(header, False, False, 0)
 
             if not collapsed:
-                if self.quota_error and not self.quota_rows:
-                    self.root.pack_start(self.label(self.quota_error, "warn"), False, False, 0)
-                for q in self.quota_rows:
+                if self.quota_error:
+                    prefix = f"Quota d'il y a {fmt_age(self.quota_updated, now)}" if self.quota_updated else "Quota indisponible"
+                    self.root.pack_start(self.label(f"{prefix} · {self.quota_error}", "warn"), False, False, 0)
+                for q in self.quota_rows or PLACEHOLDER_QUOTAS:
                     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
                     line = Gtk.Box(spacing=6)
                     line.pack_start(self.label(q["label"], "label", "bold", ellipsize=False), False, False, 0)
                     line.pack_end(self.label(fmt_reset(q["resets_at"], now), "small", "dim", ellipsize=False), False, False, 0)
-                    line.pack_end(self.label(f"{q['pct']:.0f} %", "label", "bold", ellipsize=False), False, False, 0)
+                    pct_text = "– %" if q["pct"] < 0 else f"{q['pct']:.0f} %"
+                    line.pack_end(self.label(pct_text, "label", "bold", ellipsize=False), False, False, 0)
                     bar = Gtk.ProgressBar()
                     bar.set_fraction(max(0.0, min(1.0, q["pct"] / 100)))
                     bar.get_style_context().add_class(quota_level(q["pct"]))
@@ -618,6 +700,11 @@ def run_gui():
             line.pack_start(self.dot(status_cls), False, False, 0)
             line.pack_start(self.label(s["project"], "label", "bold", ellipsize=False), False, False, 0)
             line.pack_start(self.label(STATUS_LABELS.get(s["status"], s["status"]), "small", status_cls, ellipsize=False), False, False, 0)
+            stop = Gtk.Button(label="■")
+            stop.get_style_context().add_class("flat")
+            stop.set_tooltip_text("Arrêter cette session")
+            stop.connect("clicked", lambda *_: self.confirm_stop(s))
+            line.pack_end(stop, False, False, 0)
             line.pack_end(self.label(fmt_age(s["updated"], now), "small", "dim", ellipsize=False), False, False, 0)
             line.pack_end(self.label(fmt_tokens(s["tokens5h"]), "small", "dim", ellipsize=False), False, False, 0)
             card.pack_start(line, False, False, 0)

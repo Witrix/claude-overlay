@@ -24,10 +24,11 @@ struct SessionRow: Identifiable, Equatable {
     let activity: String
     let updated: Date
     let tokens5h: Int
+    let pid: Int32
     let agents: [AgentRow]
 }
 
-struct QuotaRow: Identifiable, Equatable {
+struct QuotaRow: Identifiable, Equatable, Codable {
     let id: String
     let label: String
     let pct: Double
@@ -38,12 +39,14 @@ final class Store: ObservableObject {
     @Published var sessions: [SessionRow] = []
     @Published var quotas: [QuotaRow] = []
     @Published var quotaError: String?
+    @Published var quotaUpdated: Date?
     @Published var tokens5h = 0
     @Published var tokensToday = 0
     @Published var collapsed = UserDefaults.standard.bool(forKey: "collapsed") {
         didSet { UserDefaults.standard.set(collapsed, forKey: "collapsed") }
     }
     @Published var now = Date()
+    var stopSession: ((SessionRow) -> Void)?
 }
 
 let isoFrac: ISO8601DateFormatter = {
@@ -257,6 +260,7 @@ final class SessionScanner {
                                    activity: activity,
                                    updated: updated,
                                    tokens5h: ledger.total(since: now.addingTimeInterval(-5 * 3600), session: sid),
+                                   pid: Int32(pid),
                                    agents: agentRows))
         }
         return rows.sorted {
@@ -284,10 +288,10 @@ final class QuotaFetcher {
         return oauth["accessToken"] as? String
     }
 
-    func fetch(retry: Bool = true, done: @escaping ([QuotaRow]?, String?) -> Void) {
+    func fetch(retry: Bool = true, done: @escaping ([QuotaRow]?, String?, TimeInterval?) -> Void) {
         if token == nil { token = readToken() }
         guard let token else {
-            done(nil, "Token Claude introuvable dans le trousseau")
+            done(nil, "Token Claude introuvable dans le trousseau", nil)
             return
         }
         var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
@@ -304,7 +308,8 @@ final class QuotaFetcher {
             }
             guard code == 200, let data,
                   let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                done(nil, err?.localizedDescription ?? "Quota indisponible (HTTP \(code))")
+                let retryAfter = ((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")).flatMap(TimeInterval.init)
+                done(nil, code == 429 ? "limite d'appels atteinte" : err?.localizedDescription ?? "HTTP \(code)", retryAfter)
                 return
             }
             let labels = ["five_hour": "Session 5 h", "seven_day": "Semaine", "seven_day_opus": "Semaine Opus",
@@ -317,7 +322,7 @@ final class QuotaFetcher {
                                      pct: u.doubleValue, resetsAt: parseDate(d["resets_at"])))
             }
             rows.sort { (order.firstIndex(of: $0.id) ?? 99, $0.id) < (order.firstIndex(of: $1.id) ?? 99, $1.id) }
-            done(rows, nil)
+            done(rows, nil, nil)
         }.resume()
     }
 }
@@ -396,6 +401,9 @@ struct PulseDot: View {
     }
 }
 
+let placeholderQuotas = [QuotaRow(id: "five_hour", label: "Session 5 h", pct: -1, resetsAt: nil),
+                         QuotaRow(id: "seven_day", label: "Semaine", pct: -1, resetsAt: nil)]
+
 struct QuotaBar: View {
     let q: QuotaRow
     let now: Date
@@ -404,13 +412,15 @@ struct QuotaBar: View {
             HStack {
                 Text(q.label).font(.system(size: 11, weight: .medium))
                 Spacer()
-                Text("\(Int(q.pct.rounded())) %").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                Text(q.pct < 0 ? "– %" : "\(Int(q.pct.rounded())) %").font(.system(size: 11, weight: .semibold)).monospacedDigit()
                 Text(fmtReset(q.resetsAt, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
             }
             GeometryReader { g in
                 ZStack(alignment: .leading) {
                     Capsule().fill(Color.white.opacity(0.12))
-                    Capsule().fill(quotaColor(q.pct)).frame(width: g.size.width * min(1, max(0, q.pct / 100)))
+                    if q.pct >= 0 {
+                        Capsule().fill(quotaColor(q.pct)).frame(width: g.size.width * min(1, q.pct / 100))
+                    }
                 }
             }
             .frame(height: 5)
@@ -421,6 +431,7 @@ struct QuotaBar: View {
 struct SessionView: View {
     let s: SessionRow
     let now: Date
+    let onStop: (SessionRow) -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 6) {
@@ -430,6 +441,12 @@ struct SessionView: View {
                 Spacer()
                 Text(fmtTokens(s.tokens5h)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
                 Text(fmtAge(s.updated, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+                Button { onStop(s) } label: {
+                    Image(systemName: "stop.circle").font(.system(size: 12))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help("Arrêter cette session")
             }
             if !s.title.isEmpty {
                 Text(s.title).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
@@ -481,14 +498,15 @@ struct OverlayView: View {
                 .buttonStyle(.plain)
             }
             if !store.collapsed {
-                if let err = store.quotaError, store.quotas.isEmpty {
-                    Text(err).font(.system(size: 10)).foregroundStyle(.orange)
+                if let err = store.quotaError {
+                    Text(store.quotaUpdated.map { "Quota d'il y a \(fmtAge($0, store.now)) · \(err)" } ?? "Quota indisponible · \(err)")
+                        .font(.system(size: 10)).foregroundStyle(.orange)
                 }
-                ForEach(store.quotas) { QuotaBar(q: $0, now: store.now) }
+                ForEach(store.quotas.isEmpty ? placeholderQuotas : store.quotas) { QuotaBar(q: $0, now: store.now) }
                 if store.sessions.isEmpty {
                     Text("Aucune session Claude ouverte").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
-                ForEach(store.sessions) { SessionView(s: $0, now: store.now) }
+                ForEach(store.sessions) { SessionView(s: $0, now: store.now, onStop: { store.stopSession?($0) }) }
             }
         }
         .padding(12)
@@ -512,8 +530,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     let ledger = Ledger()
     let scanner = SessionScanner()
     let quotas = QuotaFetcher()
-    var lastQuota = Date.distantPast
+    var nextQuota = Date.distantPast
+    var quotaBackoff: TimeInterval = 0
+    let quotaInterval: TimeInterval = 300
     var clickThroughItem: NSMenuItem!
+    var updateItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         hosting = FirstMouseHostingView(rootView: OverlayView(store: store))
@@ -545,11 +566,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         clickThroughItem.state = panel.ignoresMouseEvents ? .on : .off
         menu.addItem(withTitle: "Réduire / déplier", action: #selector(toggleCollapsed), keyEquivalent: "")
         menu.addItem(withTitle: "Rafraîchir les quotas", action: #selector(refreshQuota), keyEquivalent: "")
+        updateItem = menu.addItem(withTitle: "Mettre à jour depuis GitHub", action: #selector(updateFromGitHub), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quitter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
 
+        store.stopSession = { [weak self] in self?.confirmStop($0) }
+        loadCachedQuotas()
         tick()
+        runUpdate(silent: true)
         Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.tick() }
     }
 
@@ -568,9 +593,105 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         relayout()
     }
 
-    @objc func refreshQuota() {
-        lastQuota = .distantPast
+    func confirmStop(_ s: SessionRow) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Arrêter la session \(s.project) ?"
+        alert.informativeText = [s.title, "Le processus Claude Code (pid \(s.pid)) et ses agents seront arrêtés."]
+            .filter { !$0.isEmpty }.joined(separator: "\n")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Arrêter")
+        alert.addButton(withTitle: "Annuler")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        if kill(s.pid, SIGTERM) != 0 {
+            showAlert("Impossible d'arrêter la session", String(cString: strerror(errno)))
+        }
         tick()
+    }
+
+    @objc func updateFromGitHub() {
+        runUpdate(silent: false)
+    }
+
+    func runUpdate(silent: Bool) {
+        guard let repo = Bundle.main.object(forInfoDictionaryKey: "ClaudeOverlayRepo") as? String else {
+            if !silent {
+                showAlert("Mise à jour impossible", "Dossier du repo inconnu : recompile l'app avec macos/build.sh.")
+            }
+            return
+        }
+        updateItem.title = "Mise à jour…"
+        updateItem.action = nil
+        let script = """
+        set -e
+        cd "$1"
+        before=$(git rev-parse HEAD)
+        git -c pull.rebase=false pull --ff-only 2>&1
+        after=$(git rev-parse HEAD)
+        if [ "$before" = "$after" ]; then echo __UP_TO_DATE__; exit 0; fi
+        ./macos/build.sh 2>&1
+        echo __UPDATED__
+        """
+        DispatchQueue.global().async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            p.arguments = ["-c", script, "update", repo]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            var output = ""
+            if (try? p.run()) != nil {
+                output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                p.waitUntilExit()
+            }
+            let ok = p.terminationStatus == 0
+            DispatchQueue.main.async {
+                self.updateItem.title = "Mettre à jour depuis GitHub"
+                self.updateItem.action = #selector(self.updateFromGitHub)
+                if ok && output.contains("__UPDATED__") {
+                    let app = URL(fileURLWithPath: repo).appendingPathComponent("macos/ClaudeOverlay.app").path
+                    let relaunch = Process()
+                    relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+                    relaunch.arguments = ["-c", "sleep 1; open \"$0\"", app]
+                    try? relaunch.run()
+                    NSApp.terminate(nil)
+                } else if silent {
+                    return
+                } else if ok {
+                    self.showAlert("Déjà à jour", "Aucune nouveauté sur GitHub.")
+                } else {
+                    self.showAlert("Échec de la mise à jour", String(output.suffix(1500)))
+                }
+            }
+        }
+    }
+
+    func showAlert(_ title: String, _ text: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = text
+        alert.runModal()
+    }
+
+    @objc func refreshQuota() {
+        nextQuota = .distantPast
+        tick()
+    }
+
+    func applyQuotas(_ rows: [QuotaRow], updated: Date) {
+        store.quotas = rows
+        store.quotaUpdated = updated
+        updateStatusTitle(rows)
+    }
+
+    func loadCachedQuotas() {
+        guard let data = UserDefaults.standard.data(forKey: "quotaRows"),
+              let rows = try? JSONDecoder().decode([QuotaRow].self, from: data),
+              let updated = UserDefaults.standard.object(forKey: "quotaUpdated") as? Date,
+              Date().timeIntervalSince(updated) < 6 * 3600 else { return }
+        applyQuotas(rows, updated: updated)
+        nextQuota = updated.addingTimeInterval(quotaInterval)
     }
 
     func updateStatusTitle(_ rows: [QuotaRow]) {
@@ -603,14 +724,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func tick() {
         let now = Date()
-        if now.timeIntervalSince(lastQuota) > 60 {
-            lastQuota = now
+        if now >= nextQuota {
+            nextQuota = now.addingTimeInterval(3600)
             queue.async {
-                self.quotas.fetch { rows, err in
+                self.quotas.fetch { rows, err, retryAfter in
                     DispatchQueue.main.async {
                         if let rows {
-                            self.store.quotas = rows
-                            self.updateStatusTitle(rows)
+                            self.quotaBackoff = 0
+                            self.nextQuota = Date().addingTimeInterval(self.quotaInterval)
+                            self.applyQuotas(rows, updated: Date())
+                            UserDefaults.standard.set(try? JSONEncoder().encode(rows), forKey: "quotaRows")
+                            UserDefaults.standard.set(Date(), forKey: "quotaUpdated")
+                        } else {
+                            self.quotaBackoff = min(max(self.quotaBackoff * 2, self.quotaInterval), 900)
+                            self.nextQuota = Date().addingTimeInterval(max(retryAfter ?? 0, self.quotaBackoff))
                         }
                         self.store.quotaError = err
                         self.relayout()
