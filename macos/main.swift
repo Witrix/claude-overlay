@@ -212,6 +212,7 @@ final class Store: ObservableObject {
     @Published var caffeinated = false
     @Published var language = english
     var stopSession: ((SessionRow) -> Void)?
+    var stopIdle: (([SessionRow]) -> Void)?
     var toggleCaffeinate: (() -> Void)?
 }
 
@@ -725,6 +726,7 @@ struct Routine {
     var model = ""
     var effort = ""
     var permissionMode = ""
+    var open = ""
 }
 
 func parseRoutines(_ data: Data) -> [Routine] {
@@ -735,7 +737,7 @@ func parseRoutines(_ data: Data) -> [Routine] {
                        cwd: r["cwd"] as? String ?? "~", prompt: prompt,
                        ui: r["ui"] as? String ?? "", allowedTools: r["allowedTools"] as? [String] ?? [],
                        model: r["model"] as? String ?? "", effort: r["effort"] as? String ?? "",
-                       permissionMode: r["permissionMode"] as? String ?? "")
+                       permissionMode: r["permissionMode"] as? String ?? "", open: r["open"] as? String ?? "")
     }
 }
 
@@ -761,10 +763,105 @@ func expandHome(_ path: String) -> String {
     path.hasPrefix("~") ? NSHomeDirectory() + path.dropFirst() : path
 }
 
-func claudeScript(cwd: String, prompt: String, model: String = "", effort: String = "", permissionMode: String = "") -> String {
-    "#!/bin/zsh\ncd \(shq(expandHome(cwd))) || exit 1\nclaude \(shq(prompt))"
-        + (model.isEmpty ? "" : " --model \(shq(model))") + (effort.isEmpty ? "" : " --effort \(shq(effort))")
-        + (permissionMode.isEmpty ? "" : " --permission-mode \(shq(permissionMode))") + "\n"
+// Where a Claude session opens: a terminal runs the whole script; VS Code and the desktop app only
+// get the folder and the prompt, prefilled, so the model flags and the final push are not applied.
+let launchTargets = ["terminal", "iterm", "vscode", "desktop", "herdr"]
+
+func launchTargetLabel(_ target: String) -> String {
+    switch target {
+    case "iterm": return "iTerm2"
+    case "vscode": return "VS Code"
+    case "desktop": return t("Claude (app de bureau)", "Claude (desktop app)")
+    case "herdr": return "herdr"
+    default: return "Terminal"
+    }
+}
+
+// herdr installs into one of these; the app's own PATH lacks the shell's, so look there too.
+func herdrInstalled() -> Bool {
+    let home = NSHomeDirectory()
+    let dirs = (ProcessInfo.processInfo.environment["PATH"] ?? "").split(separator: ":").map(String.init)
+        + ["/opt/homebrew/bin", "/usr/local/bin", home + "/.local/bin", home + "/.cargo/bin", home + "/bin"]
+    return dirs.contains { FileManager.default.isExecutableFile(atPath: $0 + "/herdr") }
+}
+
+// The targets this Mac can open: the terminal always, the others when their app is installed.
+func availableLaunchTargets() -> [String] {
+    launchTargets.filter { target in
+        switch target {
+        case "iterm": return NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.googlecode.iterm2") != nil
+        case "vscode": return ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"].contains { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil }
+        case "desktop": return desktopOpenURL(dir: "/", prompt: "").flatMap { NSWorkspace.shared.urlForApplication(toOpen: $0) } != nil
+        case "herdr": return herdrInstalled()
+        default: return true
+        }
+    }
+}
+
+func defaultLaunchTarget(_ available: [String] = availableLaunchTargets()) -> String {
+    // Before there was a choice, iTerm was used whenever it was installed.
+    let saved = UserDefaults.standard.string(forKey: "launchTarget") ?? "iterm"
+    return available.contains(saved) ? saved : "terminal"
+}
+
+struct LaunchRequest {
+    var dir: String
+    var prompt: String
+    var branch = ""
+    var worktree = false
+    var push = false
+    var flags = ""
+}
+
+func claudeRequest(cwd: String, prompt: String, model: String = "", effort: String = "", permissionMode: String = "") -> LaunchRequest {
+    LaunchRequest(dir: expandHome(cwd), prompt: prompt,
+                  flags: (model.isEmpty ? "" : " --model \(shq(model))") + (effort.isEmpty ? "" : " --effort \(shq(effort))")
+                      + (permissionMode.isEmpty ? "" : " --permission-mode \(shq(permissionMode))"))
+}
+
+// prepOnly: switch the branch or create the worktree, then print the folder Claude should open in.
+func launchScript(_ r: LaunchRequest, prepOnly: Bool = false) -> String {
+    var lines = ["#!/bin/zsh", "cd \(shq(r.dir)) || exit 1"]
+    if !r.branch.isEmpty && r.worktree {
+        let wt = shq(r.dir + "-worktrees/" + r.branch.replacingOccurrences(of: "/", with: "-"))
+        lines.append("[ -d \(wt) ] || git worktree add \(wt) \(shq(r.branch)) 2>/dev/null || git worktree add -b \(shq(r.branch)) \(wt) || exit 1")
+        lines.append("cd \(wt) || exit 1")
+    } else if !r.branch.isEmpty {
+        lines.append("git switch \(shq(r.branch)) 2>/dev/null || git switch -c \(shq(r.branch)) || exit 1")
+    }
+    if prepOnly { return (lines + ["pwd"]).joined(separator: "\n") + "\n" }
+    lines.append("claude" + (r.prompt.isEmpty ? "" : " " + shq(r.prompt)) + r.flags)
+    if r.push && !r.branch.isEmpty { lines.append("git push -u origin \(shq(r.branch))") }
+    return lines.joined(separator: "\n") + "\n"
+}
+
+func queryValue(_ s: String) -> String {
+    s.addingPercentEncoding(withAllowedCharacters: CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~")) ?? ""
+}
+
+func vscodeOpenURL(prompt: String, insiders: Bool = false) -> URL? {
+    URL(string: "\(insiders ? "vscode-insiders" : "vscode")://anthropic.claude-code/open" + (prompt.isEmpty ? "" : "?prompt=" + queryValue(prompt)))
+}
+
+func desktopOpenURL(dir: String, prompt: String) -> URL? {
+    URL(string: "claude://code/new?folder=" + queryValue(dir) + (prompt.isEmpty ? "" : "&q=" + queryValue(prompt)))
+}
+
+// The folder the dialogs preselect: the default folder when set, else the last one used.
+func orderFolders(_ repos: [String], defaultFolder: String?, last: String?, exists: (String) -> Bool) -> [String] {
+    var list = repos
+    if let d = defaultFolder, exists(d) {
+        list.removeAll { $0 == d }
+        list.insert(d, at: 0)
+    } else if let last, let i = list.firstIndex(of: last) {
+        list.insert(list.remove(at: i), at: 0)
+    }
+    return list
+}
+
+func herdrPaneId(_ out: String) -> String? {
+    let o = try? JSONSerialization.jsonObject(with: Data(out.utf8)) as? [String: Any]
+    return ((o?["result"] as? [String: Any])?["root_pane"] as? [String: Any])?["pane_id"] as? String
 }
 
 func appleScriptString(_ s: String) -> String {
@@ -820,20 +917,6 @@ func run(_ tool: String, _ args: [String]) -> (ok: Bool, out: String) {
     let data = pipe.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
     return (p.terminationStatus == 0, String(decoding: data, as: UTF8.self))
-}
-
-func skillScript(repo: String, skill: String, args: String, branch: String, push: Bool, worktree: Bool) -> String {
-    var lines = ["#!/bin/zsh", "cd \(shq(repo)) || exit 1"]
-    if !branch.isEmpty && worktree {
-        let wt = shq(repo + "-worktrees/" + branch.replacingOccurrences(of: "/", with: "-"))
-        lines.append("[ -d \(wt) ] || git worktree add \(wt) \(shq(branch)) 2>/dev/null || git worktree add -b \(shq(branch)) \(wt) || exit 1")
-        lines.append("cd \(wt) || exit 1")
-    } else if !branch.isEmpty {
-        lines.append("git switch \(shq(branch)) 2>/dev/null || git switch -c \(shq(branch)) || exit 1")
-    }
-    lines.append("claude \(shq(args.isEmpty ? "/\(skill)" : "/\(skill) \(args)"))")
-    if push && !branch.isEmpty { lines.append("git push -u origin \(shq(branch))") }
-    return lines.joined(separator: "\n") + "\n"
 }
 
 func ownerApp(_ pid: pid_t) -> NSRunningApplication? {
@@ -911,6 +994,13 @@ func statusColor(_ s: String) -> Color {
     case "idle": return .gray
     default: return .orange
     }
+}
+
+let idleAfter: TimeInterval = 3600
+
+// Sessions waiting for nothing: not working, and no activity for an hour.
+func idleSessions(_ sessions: [SessionRow], now: Date) -> [SessionRow] {
+    sessions.filter { $0.status != "busy" && now.timeIntervalSince($0.updated) > idleAfter }
 }
 
 func statusLabel(_ s: String) -> String {
@@ -1000,22 +1090,37 @@ struct QuotaBar: View {
 struct CaffeinateRow: View {
     let on: Bool
     let toggle: () -> Void
+    let newSession: () -> Void
     var body: some View {
-        HStack {
-            Spacer()
+        HStack(spacing: 8) {
+            Button(action: newSession) {
+                HStack(spacing: 5) {
+                    Image(systemName: "plus").font(.system(size: 12))
+                    Text(t("Nouvelle session", "New session")).font(.system(size: 12, weight: .medium))
+                        .lineLimit(1).truncationMode(.tail)
+                }
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .frame(maxWidth: .infinity)
+                .background(Capsule().fill(Color.white.opacity(0.08)))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(Color.primary)
+            .help(t("Ouvrir Claude Code dans un dossier", "Open Claude Code in a folder"))
             Button(action: toggle) {
                 HStack(spacing: 5) {
-                    Image(systemName: on ? "cup.and.saucer.fill" : "cup.and.saucer").font(.system(size: 11))
-                    Text(on ? t("Écran maintenu allumé", "Screen kept on") : t("Garder l'écran allumé", "Keep the screen on")).font(.system(size: 11, weight: .medium))
+                    Image(systemName: on ? "cup.and.saucer.fill" : "cup.and.saucer").font(.system(size: 12))
+                    Text(on ? t("Écran maintenu allumé", "Screen kept on") : t("Garder l'écran allumé", "Keep the screen on")).font(.system(size: 12, weight: .medium))
+                        .lineLimit(1).truncationMode(.tail)
                 }
-                .padding(.horizontal, 8).padding(.vertical, 4)
+                .padding(.horizontal, 10).padding(.vertical, 6)
+                .frame(maxWidth: .infinity)
                 .background(Capsule().fill(on ? Color.orange.opacity(0.3) : Color.white.opacity(0.08)))
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
             .foregroundStyle(on ? Color.orange : Color.primary)
-            .help(on ? t("Arrêter caffeinate -d", "Stop caffeinate -d") : t("Lancer caffeinate -d (s'arrête avec l'overlay)", "Start caffeinate -d (stops with the overlay)"))
-            Spacer()
+            .help(on ? t("Écran maintenu allumé : cliquez pour arrêter caffeinate -d", "Screen kept on: click to stop caffeinate -d") : t("Lancer caffeinate -d (s'arrête avec l'overlay)", "Start caffeinate -d (stops with the overlay)"))
         }
     }
 }
@@ -1176,7 +1281,8 @@ struct OverlayView: View {
                         .font(.system(size: 10)).foregroundStyle(.orange)
                 }
                 ForEach(store.quotas.isEmpty ? placeholderQuotas : store.quotas) { QuotaBar(q: $0, now: store.now, loading: store.quotasLoading) }
-                CaffeinateRow(on: store.caffeinated, toggle: { store.toggleCaffeinate?() })
+                CaffeinateRow(on: store.caffeinated, toggle: { store.toggleCaffeinate?() },
+                              newSession: { (NSApp.delegate as? AppDelegate)?.newSession() })
                 if store.sessionsLoading {
                     LoadingRow(text: t("Chargement des sessions…", "Loading sessions…"))
                 } else if store.sessions.isEmpty {
@@ -1184,6 +1290,22 @@ struct OverlayView: View {
                         .frame(maxWidth: .infinity)
                 }
                 ForEach(store.sessions) { SessionView(s: $0, now: store.now, onStop: { store.stopSession?($0) }) }
+                let idle = idleSessions(store.sessions, now: store.now)
+                if !idle.isEmpty {
+                    Button { store.stopIdle?(idle) } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "xmark.circle").font(.system(size: 12))
+                            Text(t("Fermer les sessions inactives depuis 1 h (\(idle.count))", "Close the sessions idle for 1 h (\(idle.count))"))
+                                .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .frame(maxWidth: .infinity)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(idle.map { "\($0.project) — \(fmtAge($0.updated, store.now))" }.joined(separator: "\n"))
+                }
             }
         }
         .id(store.language)
@@ -1268,6 +1390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildMenu()
 
         store.stopSession = { [weak self] in self?.confirmStop($0) }
+        store.stopIdle = { [weak self] in self?.confirmStopIdle($0) }
         store.toggleCaffeinate = { [weak self] in self?.toggleCaffeinate() }
         loadCachedQuotas()
         relayout()
@@ -1295,7 +1418,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.state = chosen == code ? .on : .off
         }
         menu.addItem(withTitle: t("Langue", "Language"), action: nil, keyEquivalent: "").submenu = languages
+        let targets = NSMenu()
+        let available = availableLaunchTargets()
+        for target in available {
+            let item = targets.addItem(withTitle: launchTargetLabel(target), action: #selector(pickLaunchTarget(_:)), keyEquivalent: "")
+            item.representedObject = target
+            item.state = defaultLaunchTarget(available) == target ? .on : .off
+        }
+        menu.addItem(withTitle: t("Ouvrir les sessions dans", "Open sessions in"), action: nil, keyEquivalent: "").submenu = targets
+        let folders = NSMenu()
+        let folder = UserDefaults.standard.string(forKey: "defaultFolder")
+        folders.addItem(withTitle: t("Le dernier utilisé", "The last one used"), action: #selector(clearDefaultFolder), keyEquivalent: "").state = folder == nil ? .on : .off
+        if let folder {
+            folders.addItem(withTitle: (folder as NSString).abbreviatingWithTildeInPath, action: nil, keyEquivalent: "").state = .on
+        }
+        folders.addItem(withTitle: t("Choisir un dossier…", "Choose a folder…"), action: #selector(chooseDefaultFolder), keyEquivalent: "")
+        menu.addItem(withTitle: t("Dossier par défaut", "Default folder"), action: nil, keyEquivalent: "").submenu = folders
         menu.addItem(.separator())
+        menu.addItem(withTitle: t("Nouvelle session…", "New session…"), action: #selector(newSession), keyEquivalent: "")
         for (title, sub) in [(t("Derniers artifacts", "Latest artifacts"), artifactsMenu), (t("Lancer un skill", "Run a skill"), skillsMenu), ("Routines", routinesMenu)] {
             sub.delegate = self
             sub.supermenu?.items.first(where: { $0.submenu === sub })?.submenu = nil
@@ -1325,6 +1465,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildMenu()
         updateStatusTitle(store.quotas)
         tick()
+    }
+
+    @objc func clearDefaultFolder() {
+        UserDefaults.standard.removeObject(forKey: "defaultFolder")
+        buildMenu()
+    }
+
+    @objc func chooseDefaultFolder() {
+        let open = NSOpenPanel()
+        open.canChooseDirectories = true
+        open.canChooseFiles = false
+        open.message = t("Dossier où s'ouvrent les nouvelles sessions et les skills", "Folder where new sessions and skills open")
+        NSApp.activate(ignoringOtherApps: true)
+        guard open.runModal() == .OK, let u = open.url else { return }
+        UserDefaults.standard.set(u.path, forKey: "defaultFolder")
+        buildMenu()
+    }
+
+    @objc func pickLaunchTarget(_ sender: NSMenuItem) {
+        UserDefaults.standard.set(sender.representedObject as? String ?? "terminal", forKey: "launchTarget")
+        buildMenu()
     }
 
     func showMenu() {
@@ -1369,35 +1530,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func runSkill(_ sender: NSMenuItem) {
         guard let skill = sender.representedObject as? String else { return }
-        var repos = recentProjects()
-        if let last = UserDefaults.standard.string(forKey: "skillRepo"), let i = repos.firstIndex(of: last) {
-            repos.insert(repos.remove(at: i), at: 0)
-        }
+        sessionDialog(skill: skill)
+    }
+
+    @objc func newSession() {
+        sessionDialog(skill: nil)
+    }
+
+    // A skill, or a new session when skill is nil: then the text field holds an optional prompt.
+    func sessionDialog(skill: String?) {
+        let repos = orderFolders(recentProjects(), defaultFolder: UserDefaults.standard.string(forKey: "defaultFolder"),
+                                 last: UserDefaults.standard.string(forKey: "skillRepo"), exists: { FileManager.default.fileExists(atPath: $0) })
         let popup = NSPopUpButton()
         popup.addItems(withTitles: repos + [t("Autre dossier…", "Other folder…")])
         let args = NSTextField()
-        args.placeholderString = t("Arguments (optionnel)", "Arguments (optional)")
+        args.placeholderString = skill == nil ? t("Prompt (optionnel)", "Prompt (optional)") : t("Arguments (optionnel)", "Arguments (optional)")
         let branch = NSTextField()
         branch.placeholderString = t("Branche (vide = branche courante)", "Branch (empty = current branch)")
-        let push = NSButton(checkboxWithTitle: t("Pousser la branche quand Claude se termine", "Push the branch when Claude finishes"), target: nil, action: nil)
+        let push = NSButton(checkboxWithTitle: t("Pousser la branche quand Claude se termine (terminal, herdr)", "Push the branch when Claude finishes (terminal, herdr)"), target: nil, action: nil)
         let issues = linearIssues ?? []
         let linear = NSPopUpButton()
-        linear.addItem(withTitle: linearIssues == nil ? t("Linear indisponible (clé « \(linearService) » du trousseau)", "Linear unavailable (keychain key “\(linearService)”)") : t("Aucune tâche Linear", "No Linear issue"))
+        linear.addItem(withTitle: linearIssues == nil && skill != nil ? t("Linear indisponible (clé « \(linearService) » du trousseau)", "Linear unavailable (keychain key “\(linearService)”)") : t("Aucune tâche Linear", "No Linear issue"))
         linear.addItems(withTitles: issues.map { "\($0.id) — \(shorten($0.title, 50))" })
         linear.target = self
         linear.action = #selector(linearPicked(_:))
+        if linearIssues == nil && skill == nil {
+            linear.isEnabled = false
+            linear.toolTip = t("Linear indisponible (clé « \(linearService) » du trousseau)", "Linear unavailable (keychain key “\(linearService)”)")
+        }
         branchField = branch
         let worktree = NSButton(checkboxWithTitle: t("Worktree séparé pour la branche (dossier <repo>-worktrees)", "Separate worktree for the branch (<repo>-worktrees folder)"), target: nil, action: nil)
         worktree.state = .on
-        let stack = NSStackView(views: [popup, linear, args, branch, worktree, push])
+        let available = availableLaunchTargets()
+        let target = NSPopUpButton()
+        target.addItems(withTitles: available.map { t("Ouvrir dans : ", "Open in: ") + launchTargetLabel($0) })
+        target.selectItem(at: available.firstIndex(of: defaultLaunchTarget(available)) ?? 0)
+        let stack = NSStackView(views: [popup, linear, args, branch, worktree, push, target])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.frame = NSRect(x: 0, y: 0, width: 380, height: 175)
-        for v in [popup, linear, args, branch] { v.widthAnchor.constraint(equalToConstant: 380).isActive = true }
+        for v in [popup, linear, args, branch, target] { v.widthAnchor.constraint(equalToConstant: 380).isActive = true }
+        stack.layoutSubtreeIfNeeded()
+        stack.frame = NSRect(origin: .zero, size: NSSize(width: 380, height: stack.fittingSize.height))
 
         let alert = NSAlert()
-        alert.messageText = "/\(skill)"
-        alert.informativeText = t("Ouvre Claude Code dans le Terminal, dans le dossier choisi.", "Opens Claude Code in the Terminal, in the chosen folder.")
+        alert.messageText = skill.map { "/\($0)" } ?? t("Nouvelle session", "New session")
+        alert.informativeText = t("Ouvre Claude Code dans le dossier choisi.", "Opens Claude Code in the chosen folder.")
         alert.accessoryView = stack
         alert.addButton(withTitle: t("Lancer", "Run"))
         alert.addButton(withTitle: t("Annuler", "Cancel"))
@@ -1421,27 +1598,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         UserDefaults.standard.set(repo, forKey: "skillRepo")
-        let picked = linear.indexOfSelectedItem - 1
-        let allArgs = ((issues.indices.contains(picked) ? [issues[picked].id] : []) + [args.stringValue])
-            .filter { !$0.isEmpty }.joined(separator: " ")
-        runInTerminal(skillScript(repo: repo, skill: skill, args: allArgs, branch: b, push: push.state == .on, worktree: worktree.state == .on))
+        let text = args.stringValue.trimmingCharacters(in: .whitespaces)
+        var prompt = text
+        if let skill {
+            let picked = linear.indexOfSelectedItem - 1
+            let allArgs = ((issues.indices.contains(picked) ? [issues[picked].id] : []) + [text]).filter { !$0.isEmpty }.joined(separator: " ")
+            prompt = allArgs.isEmpty ? "/\(skill)" : "/\(skill) \(allArgs)"
+        }
+        launch([LaunchRequest(dir: repo, prompt: prompt, branch: b, worktree: worktree.state == .on, push: push.state == .on)],
+               in: available[max(0, target.indexOfSelectedItem)])
+    }
+
+    func launch(_ requests: [LaunchRequest], in target: String) {
+        guard !requests.isEmpty else { return }
+        switch target {
+        case "vscode", "desktop":
+            DispatchQueue.global().async {
+                for r in requests {
+                    var dir = r.dir
+                    if !r.branch.isEmpty {
+                        let prep = run("/bin/zsh", ["-lc", launchScript(r, prepOnly: true)])
+                        let last = prep.out.split(separator: "\n").last.map(String.init) ?? ""
+                        guard prep.ok, FileManager.default.fileExists(atPath: last) else {
+                            DispatchQueue.main.async { notify(t("Lancement impossible", "Could not launch"), shorten(prep.out, 200)) }
+                            continue
+                        }
+                        dir = last
+                    }
+                    DispatchQueue.main.sync { target == "vscode" ? self.openInVSCode(dir: dir, prompt: r.prompt) : self.openInDesktop(dir: dir, prompt: r.prompt) }
+                    // The next link would land in the window this one is still opening.
+                    if requests.count > 1 { Thread.sleep(forTimeInterval: 2.5) }
+                }
+            }
+        case "herdr":
+            let files = requests.compactMap { r in writeScript(launchScript(r)).map { (r, $0) } }
+            DispatchQueue.global().async {
+                for (r, file) in files {
+                    let created = run("/bin/zsh", ["-lc", "herdr workspace create --cwd \(shq(r.dir)) --label \(shq((r.dir as NSString).lastPathComponent)) --focus"])
+                    guard created.ok, let pane = herdrPaneId(created.out) else {
+                        DispatchQueue.main.async { notify("herdr", shorten(created.out.isEmpty ? t("herdr introuvable", "herdr not found") : created.out, 200)) }
+                        return
+                    }
+                    let ran = run("/bin/zsh", ["-lc", "herdr pane run \(shq(pane)) \(shq("zsh " + shq(file.path)))"])
+                    if !ran.ok { DispatchQueue.main.async { notify("herdr", shorten(ran.out, 200)) } }
+                }
+            }
+        default:
+            runInTerminals(requests.map { launchScript($0) }, iterm: target == "iterm")
+        }
+    }
+
+    // ponytail: the Claude extension's link goes to the frontmost VS Code window, so the folder's
+    // window gets a head start; on a slow first launch the panel may open in another window.
+    func openInVSCode(dir: String, prompt: String) {
+        let ids = ["com.microsoft.VSCode", "com.microsoft.VSCodeInsiders"]
+        guard let id = ids.first(where: { NSWorkspace.shared.urlForApplication(withBundleIdentifier: $0) != nil }),
+              let bundle = NSWorkspace.shared.urlForApplication(withBundleIdentifier: id),
+              let link = vscodeOpenURL(prompt: prompt, insiders: id.hasSuffix("Insiders")) else {
+            notify(t("VS Code introuvable", "VS Code not found"), dir)
+            return
+        }
+        let config = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.open([URL(fileURLWithPath: dir)], withApplicationAt: bundle, configuration: config) { _, _ in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                NSWorkspace.shared.open([link], withApplicationAt: bundle, configuration: config)
+            }
+        }
+    }
+
+    func openInDesktop(dir: String, prompt: String) {
+        guard let link = desktopOpenURL(dir: dir, prompt: prompt), NSWorkspace.shared.urlForApplication(toOpen: link) != nil else {
+            notify(t("App Claude introuvable", "Claude app not found"), t("Installez Claude pour macOS.", "Install Claude for macOS."))
+            return
+        }
+        NSWorkspace.shared.open(link)
     }
 
     func runInTerminal(_ script: String) {
-        runInTerminals([script])
+        runInTerminals([script], iterm: defaultLaunchTarget() == "iterm")
     }
 
-    // ponytail: iTerm when installed (tabs through AppleScript, asks once for permission), else one
-    // Terminal window per script; Terminal tabs would need Accessibility access.
-    func runInTerminals(_ scripts: [String]) {
-        let files: [URL] = scripts.compactMap { script in
-            let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("work-overlay-\(UUID().uuidString.prefix(8)).command")
-            guard (try? script.write(to: file, atomically: true, encoding: .utf8)) != nil else { return nil }
-            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
-            return file
-        }
+    func writeScript(_ script: String) -> URL? {
+        let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("work-overlay-\(UUID().uuidString.prefix(8)).command")
+        guard (try? script.write(to: file, atomically: true, encoding: .utf8)) != nil else { return nil }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        return file
+    }
+
+    // ponytail: iTerm gets tabs through AppleScript (asks once for permission); Terminal gets one
+    // window per script, as its tabs would need Accessibility access.
+    func runInTerminals(_ scripts: [String], iterm: Bool) {
+        let files = scripts.compactMap(writeScript)
         guard !files.isEmpty else { return }
-        if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.googlecode.iterm2") != nil {
+        if iterm {
             var error: NSDictionary?
             NSAppleScript(source: itermTabsScript(files.map(\.path)))?.executeAndReturnError(&error)
             if error == nil { return }
@@ -1456,7 +1705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func startRoutine(_ r: Routine) {
         guard r.ui == "choices" else {
-            runInTerminal(claudeScript(cwd: r.cwd, prompt: r.prompt, model: r.model, effort: r.effort, permissionMode: r.permissionMode))
+            launch([claudeRequest(cwd: r.cwd, prompt: r.prompt, model: r.model, effort: r.effort, permissionMode: r.permissionMode)], in: routineTarget(r))
             return
         }
         notify(t("Routine : \(r.name)", "Routine: \(r.name)"), t("Claude prépare les choix…", "Claude is preparing the choices…"))
@@ -1476,12 +1725,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     notify(t("Routine : \(r.name) a échoué", "Routine: \(r.name) failed"), result.error)
                     return
                 }
-                self.showChoices(r.name, choices, permissionMode: r.permissionMode)
+                self.showChoices(r.name, choices, permissionMode: r.permissionMode, target: self.routineTarget(r))
             }
         }
     }
 
-    func showChoices(_ title: String, _ choices: [Choice], permissionMode: String) {
+    func routineTarget(_ r: Routine) -> String {
+        let available = availableLaunchTargets()
+        return available.contains(r.open) ? r.open : defaultLaunchTarget(available)
+    }
+
+    func showChoices(_ title: String, _ choices: [Choice], permissionMode: String, target: String) {
         var boxes: [(NSButton, Choice)] = []
         var views: [NSView] = []
         var sections: [String] = []
@@ -1508,15 +1762,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let alert = NSAlert()
         alert.messageText = title
-        alert.informativeText = t("Cochez ce que Claude doit lancer : chaque choix s'ouvre dans le Terminal (survolez-le pour voir la commande).", "Check what Claude should run: each choice opens in the Terminal (hover it to see the command).")
+        alert.informativeText = t("Cochez ce que Claude doit lancer : chaque choix s'ouvre dans \(launchTargetLabel(target)) (survolez-le pour voir la commande).", "Check what Claude should run: each choice opens in \(launchTargetLabel(target)) (hover it to see the command).")
         alert.accessoryView = stack
         alert.addButton(withTitle: boxes.isEmpty ? t("Fermer", "Close") : t("Lancer la sélection", "Run the selection"))
         if !boxes.isEmpty { alert.addButton(withTitle: t("Fermer", "Close")) }
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
-        runInTerminals(boxes.filter { $0.0.state == .on }.flatMap { $0.1.launch }.map {
-            claudeScript(cwd: $0.cwd, prompt: $0.prompt, permissionMode: permissionMode)
-        })
+        launch(boxes.filter { $0.0.state == .on }.flatMap { $0.1.launch }.map {
+            claudeRequest(cwd: $0.cwd, prompt: $0.prompt, permissionMode: permissionMode)
+        }, in: target)
     }
 
     @objc func editRoutines() {
@@ -1652,6 +1906,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if kill(s.pid, SIGTERM) != 0 {
             showAlert(t("Impossible d'arrêter la session", "Could not stop the session"), String(cString: strerror(errno)))
         }
+        tick()
+    }
+
+    func confirmStopIdle(_ sessions: [SessionRow]) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = t("Fermer \(sessions.count) session(s) inactive(s) ?", "Close \(sessions.count) idle session(s)?")
+        let now = Date()
+        alert.informativeText = sessions.map { "• \($0.project)\($0.title.isEmpty ? "" : " — " + shorten($0.title, 50)) (\(fmtAge($0.updated, now)))" }.joined(separator: "\n")
+            + "\n\n" + t("Leurs processus Claude Code et leurs agents seront arrêtés.", "Their Claude Code processes and agents will be stopped.")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: t("Fermer", "Close"))
+        alert.addButton(withTitle: t("Annuler", "Cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let failed = sessions.filter { kill($0.pid, SIGTERM) != 0 }.map(\.project)
+        if !failed.isEmpty { showAlert(t("Impossible d'arrêter certaines sessions", "Could not stop some sessions"), failed.joined(separator: ", ")) }
         tick()
     }
 
@@ -1879,6 +2149,7 @@ if CommandLine.arguments.contains("--dump") {
     precondition(parseGitInfo(status: "fatal: not a git repository", shortstat: "") == nil && fmtFiles(1) == "1 fichier" && fmtFiles(4) == "4 fichiers")
     precondition(quotaLevel(79.9) == 0 && quotaLevel(80) == 80 && quotaLevel(96) == 95)
     if CommandLine.arguments.contains("--notify") { notify("Quota Claude : test \"x\"", "80 % utilisés"); sleep(1) }
+    print("targets:", availableLaunchTargets().joined(separator: ", "))
     for r in loadRoutines() { print("routine: \(r.name) at \(r.at.isEmpty ? "-" : r.at) \(r.days) in \(r.cwd): \(shorten(r.prompt, 60))") }
     precondition(parseWorktrees("/r\t/r-wt/a\tfeat/a\tkept: local changes\nnoise\n/r\t/x\t?\tmerged into origin/main\n").map { "\($0.branch)|\(worktreeStateLabel($0.state))" }
         == ["feat/a|changements non commités", "?|fusionnée"])
@@ -1892,11 +2163,27 @@ if CommandLine.arguments.contains("--dump") {
     precondition(!routineDue(morning, now: saturday, lastRun: nil))
     precondition(routineDue(Routine(name: "e", at: "08:00", days: [], cwd: "~", prompt: "x"), now: saturday, lastRun: nil))
     precondition(!routineDue(Routine(name: "manual", at: "", days: [], cwd: "~", prompt: "x"), now: friday, lastRun: nil))
-    precondition(claudeScript(cwd: morning.cwd, prompt: morning.prompt) == "#!/bin/zsh\ncd '\(NSHomeDirectory())/git' || exit 1\nclaude '/morning-recap'\n")
+    precondition(launchScript(claudeRequest(cwd: morning.cwd, prompt: morning.prompt)) == "#!/bin/zsh\ncd '\(NSHomeDirectory())/git' || exit 1\nclaude '/morning-recap'\n")
     precondition(choicesCommand(Routine(name: "c", at: "", days: [], cwd: "/r", prompt: "it's", ui: "choices", allowedTools: ["mcp__x"], model: "haiku", effort: "low"))
         == "cd '/r' && claude -p 'it'\\''s\(choicesInstruction.replacingOccurrences(of: "'", with: "'\\''"))' --output-format json --json-schema \(shq(choicesSchema)) --allowedTools 'mcp__x' --model 'haiku' --effort 'low'")
-    precondition(claudeScript(cwd: "/r", prompt: "x", model: "sonnet") == "#!/bin/zsh\ncd '/r' || exit 1\nclaude 'x' --model 'sonnet'\n")
-    precondition(claudeScript(cwd: "/r", prompt: "x", permissionMode: "auto") == "#!/bin/zsh\ncd '/r' || exit 1\nclaude 'x' --permission-mode 'auto'\n")
+    precondition(launchScript(claudeRequest(cwd: "/r", prompt: "x", model: "sonnet")) == "#!/bin/zsh\ncd '/r' || exit 1\nclaude 'x' --model 'sonnet'\n")
+    precondition(launchScript(claudeRequest(cwd: "/r", prompt: "x", permissionMode: "auto")) == "#!/bin/zsh\ncd '/r' || exit 1\nclaude 'x' --permission-mode 'auto'\n")
+    precondition(launchScript(LaunchRequest(dir: "/r", prompt: "")) == "#!/bin/zsh\ncd '/r' || exit 1\nclaude\n")
+    precondition(launchScript(LaunchRequest(dir: "/r", prompt: "x", branch: "b", push: true), prepOnly: true)
+        == "#!/bin/zsh\ncd '/r' || exit 1\ngit switch 'b' 2>/dev/null || git switch -c 'b' || exit 1\npwd\n")
+    precondition(vscodeOpenURL(prompt: "/s a+b & c=é")?.absoluteString == "vscode://anthropic.claude-code/open?prompt=%2Fs%20a%2Bb%20%26%20c%3D%C3%A9")
+    precondition(vscodeOpenURL(prompt: "")?.absoluteString == "vscode://anthropic.claude-code/open")
+    precondition(desktopOpenURL(dir: "/r x", prompt: "hi")?.absoluteString == "claude://code/new?folder=%2Fr%20x&q=hi")
+    let row = { (status: String, age: TimeInterval) in
+        SessionRow(id: status + "\(age)", name: "", project: "p", status: status, title: "", activity: "", updated: Date(timeIntervalSinceNow: -age),
+                   tokens5h: 0, pid: 1, agents: [], cwd: "/", sessionId: "", inExtension: false, git: nil)
+    }
+    precondition(idleSessions([row("idle", 4000), row("busy", 4000), row("idle", 100)], now: Date()).map(\.id) == ["idle4000.0"])
+    precondition(orderFolders(["/a", "/b", "/c"], defaultFolder: "/d", last: "/b", exists: { _ in true }) == ["/d", "/a", "/b", "/c"])
+    precondition(orderFolders(["/a", "/b", "/c"], defaultFolder: "/c", last: "/b", exists: { _ in true }) == ["/c", "/a", "/b"])
+    precondition(orderFolders(["/a", "/b"], defaultFolder: "/gone", last: "/b", exists: { _ in false }) == ["/b", "/a"])
+    precondition(herdrPaneId(#"{"id":"1","result":{"root_pane":{"pane_id":"p_3"}}}"#) == "p_3" && herdrPaneId("error") == nil)
+    precondition(parseRoutines(Data(#"[{"name":"a","prompt":"p","open":"vscode"}]"#.utf8)).first?.open == "vscode")
     precondition(itermTabsScript(["/t/a.command", "/t/b\"c.command"]) == """
         tell application "iTerm"
         activate
@@ -1912,13 +2199,13 @@ if CommandLine.arguments.contains("--dump") {
     precondition(issueBranch(linearBranch: "jane/eng-1-add-x", title: "Add x", labels: ["Feature"]) == "feat/eng-1-add-x")
     precondition(issueBranch(linearBranch: "jane/eng-2-crash", title: "Crash", labels: ["Bug"]) == "fix/eng-2-crash")
     precondition(issueBranch(linearBranch: "eng-3-prefix", title: "Fix the prefix", labels: []) == "fix/eng-3-prefix")
-    precondition(skillScript(repo: "/r", skill: "s", args: "A-1", branch: "feat/x", push: false, worktree: true)
+    precondition(launchScript(LaunchRequest(dir: "/r", prompt: "/s A-1", branch: "feat/x", worktree: true))
         == "#!/bin/zsh\ncd '/r' || exit 1\n[ -d '/r-worktrees/feat-x' ] || git worktree add '/r-worktrees/feat-x' 'feat/x' 2>/dev/null || git worktree add -b 'feat/x' '/r-worktrees/feat-x' || exit 1\ncd '/r-worktrees/feat-x' || exit 1\nclaude '/s A-1'\n")
     precondition(shq("a'b") == "'a'\\''b'")
     precondition(isNewer("1.2.0", than: "1.1.9") && isNewer("1.10", than: "1.9.3") && isNewer("0.1", than: "dev"))
     precondition(!isNewer("1.2", than: "1.2.0") && !isNewer("1.1.9", than: "1.2.0"))
     precondition(validBranch("feat/x-1") && !validBranch("-f") && !validBranch("a b") && !validBranch("a;b"))
-    precondition(skillScript(repo: "/r", skill: "p:s", args: "", branch: "b", push: true, worktree: false)
+    precondition(launchScript(LaunchRequest(dir: "/r", prompt: "/p:s", branch: "b", push: true))
         == "#!/bin/zsh\ncd '/r' || exit 1\ngit switch 'b' 2>/dev/null || git switch -c 'b' || exit 1\nclaude '/p:s'\ngit push -u origin 'b'\n")
     exit(0)
 }

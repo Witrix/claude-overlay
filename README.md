@@ -99,6 +99,17 @@ that pane opens).
 
 The same menu opens from the `⋯` button in the panel header. It also has:
 
+- **Nouvelle session…**, also the **Nouvelle session** button under the quotas: opens Claude Code in a folder you
+  pick, with an optional prompt, an optional Linear issue and an optional branch, like **Lancer un
+  skill** below but without a skill.
+- **Dossier par défaut**: the folder the skill and new-session dialogs preselect. **Le dernier
+  utilisé** (the default) preselects the folder you launched in last; **Choisir un dossier…** sets a
+  fixed one, which comes first in the list even when it is not a recent repo. Routines keep their
+  own `cwd`.
+- **Ouvrir les sessions dans**: where new sessions, skills and routines open by default (see
+  [Where sessions open](#where-sessions-open)). The skill and new-session dialogs preset their
+  **Ouvrir dans** choice to it; change it there for a single launch.
+
 - **Derniers artifacts**: the 15 artifacts published most recently in the last 30 days, read from
   your local transcripts. Click one to open it in the browser. An artifact deleted on claude.ai
   still shows.
@@ -119,6 +130,30 @@ The same menu opens from the `⋯` button in the panel header. It also has:
   `./clean-worktrees.sh [--yes] <repo>...`. Tick
   "Pousser la branche" to run `git push -u origin <branch>` when Claude exits; it pushes the commits
   that exist then, it does not commit for you.
+
+### Where sessions open
+
+Pick the default in the menu → **Ouvrir les sessions dans**. It lists only what is installed on
+this computer (checked when the overlay starts): the terminal always, VS Code when it is installed
+(Linux and Windows: when the `code` command is on the PATH), the desktop app when it handles
+`claude://` links, herdr when the `herdr` command is found. A routine whose `open` names something
+missing opens in the default instead.
+
+- **iTerm2** (macOS, the default when installed) or **Terminal** (the default otherwise; Linux: the
+  terminal described in [Linux](#linux); Windows: PowerShell). Claude starts with the prompt and
+  runs it. Every option applies: model, effort, permission mode, branch push. Several sessions at
+  once open as tabs of one iTerm2 window, or as separate Terminal windows.
+- **VS Code**: opens the folder in VS Code, then a Claude Code panel of the Claude extension with
+  the prompt filled in. You press Enter to send it. The routine's `model`, `effort` and
+  `permissionMode` and the branch push are not applied. On Linux and Windows the `code` command
+  must be on the PATH.
+- **Claude (app de bureau)**: opens a Code session in the Claude desktop app, in that folder, with the
+  prompt filled in. The app asks you to confirm the folder each time; same limits as VS Code.
+- **herdr**: creates a workspace in [herdr](https://herdr.dev) for the folder and runs the session in
+  it, with every option, as in a terminal. herdr must be running (start `herdr` first) and on the PATH.
+
+With a branch, the overlay switches it or creates its worktree before it opens VS Code or the
+desktop app, so they open in the right folder.
 
 ### Linear issues in the skill dialog
 
@@ -162,6 +197,9 @@ The key is only sent to `https://api.linear.app/graphql`.
 
 Other behaviours:
 
+- **Close idle sessions**: when some sessions have done nothing for more than an hour (not working,
+  no activity), a **Fermer les sessions inactives depuis 1 h** button shows under the session list.
+  It lists them and asks before it stops their Claude Code processes, like each session's stop button.
 - **Click a session** to bring its app to the front. VS Code opens the window of the session's
   folder, and the session's own tab when it runs in the Claude extension; Terminal and other apps
   are raised, not the exact tab.
@@ -210,10 +248,13 @@ examples the first time:
 - `ui`: how the routine shows up. By default it opens in a terminal like any Claude session, and
   can ask you questions there. With `"choices"`, Claude works in the background (about 30 s) and
   the overlay shows what it proposes in a window with checkboxes, grouped by section: tick what you
-  want, click **Lancer la sélection**, and each ticked item opens its own Claude session. Hover a
-  checkbox to see the command it runs. With iTerm2 installed, the sessions open as tabs of one
-  iTerm window (macOS asks once to let the overlay control iTerm); otherwise each opens its own
-  Terminal window. On Linux, each opens its own terminal window.
+  want, click **Lancer la sélection**, and each ticked item opens its own Claude session, where
+  sessions open (see `open` below). Hover a checkbox to see the command it runs. In iTerm2, the
+  sessions open as tabs of one window (macOS asks once to let the overlay control iTerm); in
+  Terminal, each opens its own window. On Linux, each opens its own terminal window.
+- `open`: optional, where this routine opens, overriding the menu's default: `"terminal"`,
+  `"iterm"` (macOS), `"vscode"`, `"desktop"` or `"herdr"` (see [Where sessions open](#where-sessions-open)). For a
+  `choices` routine, it is where the items you tick open.
 - `model` and `effort`: optional, passed to Claude (`"haiku"`, `"sonnet"`…; `"low"` … `"max"`).
   Without them the routine uses your default model. A routine that only gathers and sorts
   information rarely needs more than `"haiku"` with `"low"` effort: about 25 times cheaper, and
@@ -265,7 +306,8 @@ The token is read from `~/.claude/.credentials.json`.
 Right-click the panel to collapse it, refresh quotas or quit. Tick **Lancer au démarrage** in that
 menu to start the overlay when you log in: it writes `~/.config/autostart/work-overlay.desktop`,
 which runs this script with the same Python; untick it to remove the file. The menu also has **Derniers
-artifacts** and **Lancer un skill**, which work as on macOS (see above), with these differences:
+artifacts**, **Lancer un skill**, **Nouvelle session…** (also the button under the quotas), **Dossier par défaut** and
+**Ouvrir les sessions dans**, which work as on macOS (see above), with these differences:
 
 - the skill opens in the first terminal found (`x-terminal-emulator`, `gnome-terminal`, `konsole`,
   `xfce4-terminal`, `kitty`, `alacritty`, `foot`, `xterm`). To pick another one, set `terminal` in
@@ -309,7 +351,9 @@ menu has the same entries as on Linux, with these differences:
   icon's menu.
 - **Lancer au démarrage** writes a `WorkOverlay` value in the registry key
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; untick it to remove the value.
-- **Lancer un skill** opens PowerShell (`pwsh` when installed, else Windows PowerShell). With
+- There are no routines. **Nouvelle session…** (also the button under the quotas), **Dossier par
+  défaut** and **Ouvrir les sessions dans** work as on macOS; herdr support on Windows is in beta on herdr's side.
+- **Lancer un skill** in a terminal opens PowerShell (`pwsh` when installed, else Windows PowerShell). With
   Windows PowerShell 5.1, a `"` typed in the arguments does not reach the skill.
 - **Nettoyer les worktrees…** needs Git for Windows: it runs `clean-worktrees.sh` in Git Bash.
 - The stop button ends the session's process tree at once (`taskkill /T /F`): Windows has no

@@ -209,7 +209,9 @@ def psq(s):
 
 # ponytail: Windows PowerShell 5.1 drops double quotes inside an argument passed to a program,
 # so skill arguments containing " arrive altered; PowerShell 7.3+ passes them intact.
-def skill_script(repo, skill, args, branch, push, worktree):
+# prep_only: switch the branch or create the worktree, then print the folder Claude should open in.
+def session_script(r, prep_only=False):
+    repo, branch, worktree = r["dir"], r["branch"], r["worktree"]
     lines = [f"Set-Location -LiteralPath {psq(repo)}", "if (-not $?) { return }"]
     if branch and worktree:
         wt = psq(repo + "-worktrees\\" + branch.replace("/", "-"))
@@ -228,10 +230,24 @@ def skill_script(repo, skill, args, branch, push, worktree):
             f"if ($LASTEXITCODE -ne 0) {{ git switch -c {psq(branch)} }}",
             "if ($LASTEXITCODE -ne 0) { return }",
         ]
-    lines.append("claude " + psq(f"/{skill} {args}".strip()))
-    if push and branch:
+    if prep_only:
+        return "\r\n".join(lines + ["(Get-Location).Path"]) + "\r\n"
+    lines.append("claude" + (" " + psq(r["prompt"]) if r["prompt"] else ""))
+    if r["push"] and branch:
         lines.append(f"git push -u origin {psq(branch)}")
     return "\r\n".join(lines) + "\r\n"
+
+
+def powershell():
+    return shutil.which("pwsh") or "powershell"
+
+
+def write_script(text):
+    fd, script = tempfile.mkstemp(prefix="work-overlay-", suffix=".ps1")
+    # the BOM makes Windows PowerShell 5.1 read the file as UTF-8
+    with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
+        f.write(text)
+    return script
 
 
 def recent_projects():
@@ -261,11 +277,15 @@ def dump():
     core.dump()
     assert psq("a'b") == "'a''b'"
     assert quota_step(79.9) == 0 and quota_step(80) == 80 and quota_step(96) == 95
-    assert skill_script("C:\\r", "p:s", "", "b", True, False) == (
+    assert session_script(core.launch_request("C:\\r", "/p:s", "b", False, True)) == (
         "Set-Location -LiteralPath 'C:\\r'\r\nif (-not $?) { return }\r\ngit switch 'b' 2>$null\r\n"
         "if ($LASTEXITCODE -ne 0) { git switch -c 'b' }\r\nif ($LASTEXITCODE -ne 0) { return }\r\n"
         "claude '/p:s'\r\ngit push -u origin 'b'\r\n")
-    assert skill_script("C:\\r", "s", "A-1; x", "feat/x", False, True) == (
+    assert session_script(core.launch_request("C:\\r", "", "b"), prep_only=True) == (
+        "Set-Location -LiteralPath 'C:\\r'\r\nif (-not $?) { return }\r\ngit switch 'b' 2>$null\r\n"
+        "if ($LASTEXITCODE -ne 0) { git switch -c 'b' }\r\nif ($LASTEXITCODE -ne 0) { return }\r\n(Get-Location).Path\r\n")
+    assert session_script(core.launch_request("C:\\r", "")) == "Set-Location -LiteralPath 'C:\\r'\r\nif (-not $?) { return }\r\nclaude\r\n"
+    assert session_script(core.launch_request("C:\\r", "/s A-1; x", "feat/x", True, False)) == (
         "Set-Location -LiteralPath 'C:\\r'\r\nif (-not $?) { return }\r\n"
         "if (-not (Test-Path -LiteralPath 'C:\\r-worktrees\\feat-x')) {\r\n"
         "  git worktree add 'C:\\r-worktrees\\feat-x' 'feat/x' 2>$null\r\n"
@@ -291,6 +311,7 @@ def run_gui(smoke=False):
     class Overlay:
         def __init__(self):
             self.config = self.load_config()
+            self.targets = core.available_targets() if WIN else ["terminal"]
             core.set_language(self.config.get("language"))
             self.ledger = core.Ledger()
             self.scanner = core.SessionScanner()
@@ -459,12 +480,50 @@ def run_gui(smoke=False):
             if WIN:
                 self.menu.add_checkbutton(label=tr("Lancer au démarrage", "Launch at startup"), variable=self.autostart, command=self.toggle_autostart)
             self.menu.add_cascade(label=tr("Langue", "Language"), menu=languages)
+            targets = tk.Menu(self.menu, tearoff=0)
+            self.target_var = tk.StringVar(value=self.launch_target())
+            for target in self.targets:
+                targets.add_radiobutton(label=core.launch_target_label(target), variable=self.target_var, value=target, command=self.pick_launch_target)
+            self.menu.add_cascade(label=tr("Ouvrir les sessions dans", "Open sessions in"), menu=targets)
+            folders = tk.Menu(self.menu, tearoff=0)
+            folder = self.config.get("default_folder")
+            self.folder_var = tk.StringVar(value=folder or "")
+            folders.add_radiobutton(label=tr("Le dernier utilisé", "The last one used"), variable=self.folder_var, value="", command=self.clear_default_folder)
+            if folder:
+                folders.add_radiobutton(label=folder, variable=self.folder_var, value=folder, state="disabled")
+            folders.add_command(label=tr("Choisir un dossier…", "Choose a folder…"), command=self.choose_default_folder)
+            self.menu.add_cascade(label=tr("Dossier par défaut", "Default folder"), menu=folders)
             self.menu.add_separator()
+            self.menu.add_command(label=tr("Nouvelle session…", "New session…"), command=lambda: self.session_dialog(None))
             self.menu.add_cascade(label=tr("Derniers artifacts", "Latest artifacts"), menu=self.arts_menu)
             self.menu.add_cascade(label=tr("Lancer un skill", "Run a skill"), menu=self.skills_menu)
             self.menu.add_command(label=tr("Nettoyer les worktrees…", "Clean up worktrees…"), command=self.clean_worktrees)
             self.menu.add_separator()
             self.menu.add_command(label=tr("Quitter", "Quit"), command=self.quit)
+
+        def launch_target(self):
+            return core.pick_target(self.config.get("launch_target"), available=self.targets)
+
+        def clear_default_folder(self):
+            self.config.pop("default_folder", None)
+            self.save_config()
+            self.root.after(1, self.rebuild_menu)
+
+        def choose_default_folder(self):
+            path = filedialog.askdirectory(parent=self.root, title=tr("Dossier par défaut", "Default folder"))
+            if path:
+                self.config["default_folder"] = os.path.normpath(path)
+                self.save_config()
+                self.rebuild_menu()
+
+        def rebuild_menu(self):
+            self.build_menu()
+            self.extras_state = None
+            self.fill_extras()
+
+        def pick_launch_target(self):
+            self.config["launch_target"] = self.target_var.get()
+            self.save_config()
 
         def pick_language(self):
             code = self.language.get()
@@ -507,18 +566,15 @@ def run_gui(smoke=False):
             for plugin, names in skills:
                 sub = tk.Menu(self.skills_menu, tearoff=0)
                 for name in names:
-                    sub.add_command(label=name, command=lambda skill=f"{plugin}:{name}": self.run_skill(skill))
+                    sub.add_command(label=name, command=lambda skill=f"{plugin}:{name}": self.session_dialog(skill))
                 self.skills_menu.add_cascade(label=plugin, menu=sub)
 
-        def run_skill(self, skill):
-            repos = recent_projects()
-            last = self.config.get("skill_repo")
-            if last in repos:
-                repos.remove(last)
-                repos.insert(0, last)
+        # A skill, or a new session when skill is None: then the text field holds an optional prompt.
+        def session_dialog(self, skill):
+            repos = core.order_folders(recent_projects(), self.config.get("default_folder"), self.config.get("skill_repo"))
             issues = self.linear or []
             dialog = tk.Toplevel(self.root)
-            dialog.title(f"/{skill}")
+            dialog.title(f"/{skill}" if skill else tr("Nouvelle session", "New session"))
             dialog.attributes("-topmost", True)
             dialog.resizable(False, False)
             box = ttk.Frame(dialog, padding=12)
@@ -531,11 +587,13 @@ def run_gui(smoke=False):
 
             repo = field(tr("Dépôt", "Repository"), ttk.Combobox(box, values=repos + [tr("Autre dossier…", "Other folder…")], state="readonly", width=64))
             repo.current(0)
-            first = tr("Linear indisponible (linear_api_key dans config.json)", "Linear unavailable (linear_api_key in config.json)") if self.linear is None else tr("Aucune tâche Linear", "No Linear issue")
+            first = tr("Linear indisponible (linear_api_key dans config.json)", "Linear unavailable (linear_api_key in config.json)") if self.linear is None and skill else tr("Aucune tâche Linear", "No Linear issue")
             linear = field(tr("Tâche Linear", "Linear issue"), ttk.Combobox(
                 box, values=[first] + [f"{i['id']} — {core.shorten(i['title'], 50)}" for i in issues], state="readonly"))
             linear.current(0)
-            args = field(tr("Arguments (optionnel)", "Arguments (optional)"), ttk.Entry(box))
+            if self.linear is None and not skill:
+                linear.configure(state="disabled")
+            args = field(tr("Arguments (optionnel)", "Arguments (optional)") if skill else tr("Prompt (optionnel)", "Prompt (optional)"), ttk.Entry(box))
             branch = field(tr("Branche (vide = branche courante)", "Branch (empty = current branch)"), ttk.Entry(box))
 
             def linear_picked(_event):
@@ -546,15 +604,20 @@ def run_gui(smoke=False):
             linear.bind("<<ComboboxSelected>>", linear_picked)
             worktree, push = tk.BooleanVar(value=True), tk.BooleanVar(value=False)
             ttk.Checkbutton(box, text=tr("Worktree séparé pour la branche (dossier <repo>-worktrees)", "Separate worktree for the branch (<repo>-worktrees folder)"), variable=worktree).pack(anchor="w")
-            ttk.Checkbutton(box, text=tr("Pousser la branche quand Claude se termine", "Push the branch when Claude finishes"), variable=push).pack(anchor="w")
+            ttk.Checkbutton(box, text=tr("Pousser la branche quand Claude se termine (terminal, herdr)", "Push the branch when Claude finishes (terminal, herdr)"), variable=push).pack(anchor="w")
+            target = field(tr("Ouvrir dans", "Open in"), ttk.Combobox(box, values=[core.launch_target_label(t) for t in self.targets], state="readonly"))
+            target.current(self.targets.index(self.launch_target()))
             answer = {}
 
             def launch():
                 picked = linear.current() - 1
+                text = args.get().strip()
+                all_args = " ".join(x for x in ([issues[picked]["id"]] if picked >= 0 else []) + [text] if x)
                 answer.update(
                     path=repo.get() if repo.current() < len(repos) else None,
-                    args=" ".join(x for x in ([issues[picked]["id"]] if picked >= 0 else []) + [args.get().strip()] if x),
-                    branch=branch.get().strip())
+                    prompt=f"/{skill} {all_args}".strip() if skill else text,
+                    branch=branch.get().strip(),
+                    target=self.targets[max(0, target.current())])
                 dialog.destroy()
 
             buttons = ttk.Frame(box)
@@ -581,19 +644,66 @@ def run_gui(smoke=False):
                 return
             self.config["skill_repo"] = path
             self.save_config()
-            self.run_in_terminal(skill_script(path, skill, answer["args"], b, push.get(), worktree.get()))
+            self.launch([core.launch_request(path, answer["prompt"], b, worktree.get(), push.get())], answer["target"])
+
+        def launch(self, requests, target):
+            if not WIN:
+                messagebox.showerror(tr("Indisponible", "Unavailable"),
+                                     tr("Le lancement d'une session n'existe que sous Windows.", "Starting a session only exists on Windows."), parent=self.root)
+                return
+            if target == "terminal":
+                for r in requests:
+                    self.run_in_terminal(session_script(r))
+                return
+            hidden = {"capture_output": True, "text": True, "creationflags": subprocess.CREATE_NO_WINDOW}
+
+            def work():
+                for i, r in enumerate(requests):
+                    try:
+                        if target == "herdr":
+                            created = subprocess.run(["herdr", "workspace", "create", "--cwd", r["dir"], "--label", os.path.basename(r["dir"]), "--focus"], **hidden)
+                            pane = core.herdr_pane_id(created.stdout)
+                            if not pane:
+                                return ("herdr", created.stderr or created.stdout)
+                            script = write_script(session_script(r))
+                            ran = subprocess.run(["herdr", "pane", "run", pane, f'"{powershell()}" -ExecutionPolicy Bypass -File "{script}"'], **hidden)
+                            if ran.returncode:
+                                return ("herdr", ran.stderr or ran.stdout)
+                            continue
+                        directory = r["dir"]
+                        if r["branch"]:
+                            prep = subprocess.run([powershell(), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", write_script(session_script(r, prep_only=True))], **hidden)
+                            directory = core.last_dir(prep.stdout)
+                            if not directory:
+                                return (tr("Lancement impossible", "Could not launch"), prep.stderr or prep.stdout)
+                        if target == "vscode":
+                            code = shutil.which("code")
+                            if not code:
+                                return (tr("VS Code introuvable", "VS Code not found"), tr("La commande code n'est pas dans le PATH.", "The code command is not on the PATH."))
+                            subprocess.Popen([code, directory], creationflags=subprocess.CREATE_NO_WINDOW)
+                            # ponytail: the extension's link goes to the frontmost VS Code window, so the folder's window gets a head start
+                            time.sleep(1.5)
+                            os.startfile(core.vscode_url(r["prompt"]))
+                        else:
+                            os.startfile(core.desktop_url(directory, r["prompt"]))
+                        if i < len(requests) - 1:
+                            time.sleep(2.5)
+                    except OSError as e:
+                        return (target, str(e))
+                return (None, "")
+
+            def done(title, error):
+                if title:
+                    messagebox.showerror(title, core.shorten(error, 300) or tr("introuvable", "not found"), parent=self.root)
+
+            self.in_thread(work, done)
 
         def run_in_terminal(self, text):
             if not WIN:
                 messagebox.showerror(tr("Indisponible", "Unavailable"),
                                      tr("Le lancement dans un terminal n'existe que sous Windows.", "Running in a terminal only exists on Windows."), parent=self.root)
                 return
-            fd, script = tempfile.mkstemp(prefix="work-overlay-", suffix=".ps1")
-            # the BOM makes Windows PowerShell 5.1 read the file as UTF-8
-            with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
-                f.write(text)
-            shell = shutil.which("pwsh") or "powershell"
-            subprocess.Popen([shell, "-NoExit", "-ExecutionPolicy", "Bypass", "-File", script],
+            subprocess.Popen([powershell(), "-NoExit", "-ExecutionPolicy", "Bypass", "-File", write_script(text)],
                              creationflags=subprocess.CREATE_NEW_CONSOLE)
 
         def clean_worktrees(self):
@@ -644,16 +754,37 @@ def run_gui(smoke=False):
                     icon="warning", parent=self.root):
                 return
             try:
-                if WIN:
-                    # Windows has no SIGTERM: this ends the process tree at once, without a clean shutdown
-                    done = subprocess.run(["taskkill", "/PID", str(s["pid"]), "/T", "/F"], capture_output=True, text=True,
-                                          errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
-                    if done.returncode != 0:
-                        raise OSError(done.stderr.strip() or done.stdout.strip() or f"taskkill: code {done.returncode}")
-                else:
-                    os.kill(s["pid"], signal.SIGTERM)
+                self.stop_process(s["pid"])
             except OSError as e:
                 messagebox.showerror(tr("Impossible d'arrêter la session", "Could not stop the session"), str(e), parent=self.root)
+            self.tick(reschedule=False)
+
+        def stop_process(self, pid):
+            if WIN:
+                # Windows has no SIGTERM: this ends the process tree at once, without a clean shutdown
+                done = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True,
+                                      errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+                if done.returncode != 0:
+                    raise OSError(done.stderr.strip() or done.stdout.strip() or f"taskkill: code {done.returncode}")
+            else:
+                os.kill(pid, signal.SIGTERM)
+
+        def confirm_stop_idle(self, sessions):
+            now = time.time()
+            lines = "\n".join(f"• {s['project']}" + (f" — {core.shorten(s['title'], 50)}" if s["title"] else "") + f" ({core.fmt_age(s['updated'], now)})" for s in sessions)
+            if not messagebox.askokcancel(
+                    tr(f"Fermer {len(sessions)} session(s) inactive(s) ?", f"Close {len(sessions)} idle session(s)?"),
+                    lines + "\n\n" + tr("Leurs processus Claude Code et leurs agents seront arrêtés.", "Their Claude Code processes and agents will be stopped."),
+                    icon="warning", parent=self.root):
+                return
+            failed = []
+            for s in sessions:
+                try:
+                    self.stop_process(s["pid"])
+                except OSError:
+                    failed.append(s["project"])
+            if failed:
+                messagebox.showerror(tr("Impossible d'arrêter certaines sessions", "Could not stop some sessions"), ", ".join(failed), parent=self.root)
             self.tick(reschedule=False)
 
         def in_thread(self, work, done):
@@ -802,8 +933,8 @@ def run_gui(smoke=False):
                 text += "…"
             return tk.Label(parent, text=text, font=f, fg=fg, bg=parent["bg"], bd=0, padx=0, pady=0, anchor="w")
 
-        def button(self, parent, text, command):
-            b = self.label(parent, text, "label")
+        def button(self, parent, text, command, font="label", width=None):
+            b = self.label(parent, text, font, width=width)
             b.configure(cursor="hand2", padx=self.px(4))
 
             def press(_event):
@@ -884,16 +1015,29 @@ def run_gui(smoke=False):
                     if fraction:
                         tk.Frame(trough, bg=LEVEL_COLORS[core.quota_level(q["pct"])]).place(relwidth=fraction, relheight=1)
                     box.pack(fill="x", pady=(self.px(8), 0))
-                pill = self.button(body, "☕ " + (tr("Écran maintenu allumé", "Screen kept on") if self.awake else tr("Garder l'écran allumé", "Keep the screen on")),
-                                   self.toggle_awake)
-                pill.configure(bg=AWAKE_BG if self.awake else CARD, fg=ORANGE if self.awake else FG, padx=self.px(10), pady=self.px(3))
-                pill.pack(pady=(self.px(8), 0))
+                actions = tk.Frame(body, bg=BG)
+                actions.pack(fill="x", pady=(self.px(8), 0))
+                actions.columnconfigure((0, 1), weight=1, uniform="actions")
+                half = (self.width - self.px(8)) // 2 - 2 * self.px(10)
+                create = self.button(actions, "+ " + tr("Nouvelle session", "New session"), lambda: self.session_dialog(None), "bold", half)
+                create.configure(bg=CARD, fg=FG, padx=self.px(10), pady=self.px(5), anchor="center")
+                create.grid(row=0, column=0, sticky="ew", padx=(0, self.px(4)))
+                pill = self.button(actions, "☕ " + (tr("Écran maintenu allumé", "Screen kept on") if self.awake else tr("Garder l'écran allumé", "Keep the screen on")),
+                                   self.toggle_awake, "bold", half)
+                pill.configure(bg=AWAKE_BG if self.awake else CARD, fg=ORANGE if self.awake else FG, padx=self.px(10), pady=self.px(5), anchor="center")
+                pill.grid(row=0, column=1, sticky="ew", padx=(self.px(4), 0))
                 if self.loading:
                     L(body, self.loading_text(tr("Chargement des sessions", "Loading sessions")), "label", DIM).pack(pady=(self.px(8), 0))
                 elif not self.sessions:
                     L(body, tr("Aucune session Claude ouverte", "No Claude session open"), "label", DIM).pack(pady=(self.px(8), 0))
                 for s in self.sessions:
                     self.session_card(body, s, now).pack(fill="x", pady=(self.px(8), 0))
+                idle = core.idle_sessions(self.sessions, now)
+                if idle:
+                    close = self.button(body, "✕ " + tr(f"Fermer les sessions inactives depuis 1 h ({len(idle)})", f"Close the sessions idle for 1 h ({len(idle)})"),
+                                        lambda: self.confirm_stop_idle(idle), "bold", self.width - 2 * self.px(10))
+                    close.configure(bg=CARD, fg=FG, padx=self.px(10), pady=self.px(5), anchor="center")
+                    close.pack(fill="x", pady=(self.px(8), 0))
 
             body.pack(padx=1, pady=1)
             if self.body:
