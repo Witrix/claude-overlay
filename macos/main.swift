@@ -447,7 +447,7 @@ func recentProjects() -> [String] {
     var seen = Set<String>()
     return readTail(claudeDir.appendingPathComponent("history.jsonl"), bytes: 400_000).reversed()
         .compactMap { $0["project"] as? String }
-        .filter { seen.insert($0).inserted && FileManager.default.fileExists(atPath: $0 + "/.git") }
+        .filter { !$0.contains("-worktrees/") && seen.insert($0).inserted && FileManager.default.fileExists(atPath: $0 + "/.git") }
 }
 
 func shq(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
@@ -780,6 +780,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             sub.delegate = self
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
         }
+        menu.addItem(withTitle: "Nettoyer les worktrees…", action: #selector(cleanWorktrees), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quitter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
@@ -874,14 +875,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         UserDefaults.standard.set(repo, forKey: "skillRepo")
-        let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("claude-overlay-skill.command")
         let picked = linear.indexOfSelectedItem - 1
         let allArgs = ((issues.indices.contains(picked) ? [issues[picked].id] : []) + [args.stringValue])
             .filter { !$0.isEmpty }.joined(separator: " ")
-        let script = skillScript(repo: repo, skill: skill, args: allArgs, branch: b, push: push.state == .on, worktree: worktree.state == .on)
+        runInTerminal(skillScript(repo: repo, skill: skill, args: allArgs, branch: b, push: push.state == .on, worktree: worktree.state == .on))
+    }
+
+    func runInTerminal(_ script: String) {
+        let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("claude-overlay-\(UUID().uuidString.prefix(8)).command")
         guard (try? script.write(to: file, atomically: true, encoding: .utf8)) != nil else { return }
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
         NSWorkspace.shared.open(file)
+    }
+
+    @objc func cleanWorktrees() {
+        guard let tool = Bundle.main.path(forResource: "clean-worktrees", ofType: "sh") else { return }
+        let repos = Set(recentProjects() + [UserDefaults.standard.string(forKey: "skillRepo")].compactMap { $0 })
+        runInTerminal("#!/bin/zsh\nbash \(shq(tool)) \(repos.sorted().map(shq).joined(separator: " "))\n")
     }
 
     @objc func toggleVisible() {

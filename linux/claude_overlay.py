@@ -204,7 +204,7 @@ def recent_projects():
     seen = []
     for o in reversed(read_tail(CLAUDE_DIR / "history.jsonl", 400_000)):
         project = o.get("project") if isinstance(o, dict) else None
-        if project and project not in seen and os.path.exists(os.path.join(project, ".git")):
+        if project and "-worktrees/" not in project and project not in seen and os.path.exists(os.path.join(project, ".git")):
             seen.append(project)
     return seen
 
@@ -725,6 +725,7 @@ def run_gui():
                         None,
                         ("Derniers artifacts", Gtk.Menu()),
                         ("Lancer un skill", Gtk.Menu()),
+                        ("Nettoyer les worktrees…", self.clean_worktrees),
                         None,
                         ("Quitter", lambda *_: Gtk.main_quit())]
             for entry in entries:
@@ -737,7 +738,7 @@ def run_gui():
                 else:
                     item.connect("activate", entry[1])
                 menu.append(item)
-            self.extras.append((entries[-5][1], entries[-4][1]))
+            self.extras.append((entries[-6][1], entries[-5][1]))
             menu.show_all()
             return menu
 
@@ -829,9 +830,17 @@ def run_gui():
                 return
             self.config["skill_repo"] = path
             self.save_config()
-            fd, script = tempfile.mkstemp(prefix="claude-overlay-skill-", suffix=".sh")
+            self.run_in_terminal(skill_script(path, skill, all_args, b, do_push, use_worktree))
+
+        def clean_worktrees(self, *_):
+            tool = Path(__file__).resolve().parent.parent / "clean-worktrees.sh"
+            repos = sorted(set(recent_projects() + [r for r in [self.config.get("skill_repo")] if r]))
+            self.run_in_terminal("#!/bin/bash\nbash " + " ".join(shlex.quote(str(x)) for x in [tool, *repos]) + "\n")
+
+        def run_in_terminal(self, text):
+            fd, script = tempfile.mkstemp(prefix="claude-overlay-", suffix=".sh")
             with os.fdopen(fd, "w") as f:
-                f.write(skill_script(path, skill, all_args, b, do_push, use_worktree))
+                f.write(text)
             os.chmod(script, 0o700)
             command = terminal_command(script, self.config.get("terminal"))
             if not command:

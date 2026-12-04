@@ -7,6 +7,7 @@ REPO=$(cd .. && pwd)
 COMMIT=$(git -C "$REPO" rev-parse HEAD)
 mkdir -p $TMP/Contents/MacOS $TMP/Contents/Resources
 cp icon/AppIcon.icns $TMP/Contents/Resources/
+cp ../clean-worktrees.sh $TMP/Contents/Resources/
 swiftc -O -swift-version 5 -target arm64-apple-macos14 main.swift -o $TMP/Contents/MacOS/ClaudeOverlay
 cat > $TMP/Contents/Info.plist <<EOF
 <?xml version="1.0" encoding="UTF-8"?>

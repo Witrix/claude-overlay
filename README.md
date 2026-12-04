@@ -41,8 +41,12 @@ The same menu opens from the `⋯` button in the panel header. It also has:
   repo, on that branch (created if needed), and runs `/plugin:skill <issue> <arguments>`. With
   "Worktree séparé" ticked (the default), the branch is checked out in its own folder,
   `<repo>-worktrees/<branch>`, so your working copy and the sessions running in it are untouched;
-  running the same branch again reuses that folder. Remove it with `git worktree remove <folder>`
-  once the branch is merged. Tick
+  running the same branch again reuses that folder.
+- **Nettoyer les worktrees…**: opens a terminal that lists the worktrees of your recent repos and
+  removes, after a y/N confirmation, those whose branch is merged (its remote branch is deleted, or
+  it is pushed and contained in the default branch). Worktrees with local changes and branches
+  never pushed are kept, and the branches themselves are never deleted. Same script by hand:
+  `./clean-worktrees.sh [--yes] <repo>...`. Tick
   "Pousser la branche" to run `git push -u origin <branch>` when Claude exits; it pushes the commits
   that exist then, it does not commit for you.
 
