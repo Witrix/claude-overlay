@@ -2,6 +2,10 @@
 
 # Claude overlay
 
+> This is a personal project, built for my own use and shared as is. It is not meant as a public
+> product: there is no support, things may break or change without notice, and the interface is in
+> French. It is not affiliated with Anthropic.
+
 A small always-on-top panel that shows what Claude Code is doing right now:
 
 - your plan quotas (5-hour session, week, per model) with time until reset;
@@ -10,8 +14,10 @@ A small always-on-top panel that shows what Claude Code is doing right now:
 - the subagents each session is running, and what they are doing.
 
 Quotas refresh every 5 minutes (slower when the API rate-limits). Each session has a stop button that
-ends its Claude Code process, after a confirmation. At launch, and from the menu, the app pulls this
-repository and restarts itself when there is something new (the macOS version rebuilds first).
+ends its Claude Code process, after a confirmation. At launch, and from the menu, the app checks this
+repository for new commits. It lists them and asks before it applies them: nothing is downloaded into
+your working copy or run without your confirmation. It then restarts itself (the macOS version
+rebuilds first).
 
 It reads Claude Code's local files in `~/.claude` (or `$CLAUDE_CONFIG_DIR`). For quotas it calls
 `https://api.anthropic.com/api/oauth/usage` with your Claude Code login token. This endpoint is not
@@ -77,11 +83,11 @@ Use it:
 1. Open the menu → **Lancer un skill** and pick a skill.
 2. In the second dropdown, pick an issue. It lists up to 40 issues assigned to you that are started
    or to do, the most recently updated first.
-3. The branch field fills with a name built from the issue: `fix/myc-2531-crash-on-save` when the
-   issue has a bug or fix label, or "bug" / "fix" in its title, and `feat/myc-2529-video-partage…`
+3. The branch field fills with a name built from the issue: `fix/eng-124-crash-on-save` when the
+   issue has a bug or fix label, or "bug" / "fix" in its title, and `feat/eng-123-share-video…`
    otherwise. Change it, or empty it to stay on the current branch.
 4. Click **Lancer**. The issue identifier goes in front of your arguments: the skill runs as
-   `/plugin:skill MYC-2529 <arguments>`.
+   `/plugin:skill ENG-123 <arguments>`.
 
 To change the key, run the same command with `-U`. To remove it:
 

@@ -173,7 +173,7 @@ class ArtifactScanner:
                     continue
                 r = o.get("toolUseResult") if isinstance(o, dict) else None
                 url = r.get("url") if isinstance(r, dict) else None
-                if not isinstance(url, str) or "/artifact/" not in url:
+                if not isinstance(url, str) or not url.startswith("https://claude.ai/") or "/artifact/" not in url:
                     continue
                 date = parse_date(o.get("timestamp")) or mtime
                 old = self.by_url.get(url)
@@ -548,8 +548,8 @@ def dump():
     for i in issues or []:
         print(f"   {i['id']} — {shorten(i['title'], 50)} [{i['branch']}]")
     assert valid_branch("feat/x-1") and not valid_branch("-f") and not valid_branch("a b") and not valid_branch("a;b")
-    assert issue_branch("amazin/myc-1-add-x", "Add x", ["Feature"]) == "feat/myc-1-add-x"
-    assert issue_branch("amazin/myc-2-crash", "Crash", ["Bug"]) == "fix/myc-2-crash"
+    assert issue_branch("jane/eng-1-add-x", "Add x", ["Feature"]) == "feat/eng-1-add-x"
+    assert issue_branch("jane/eng-2-crash", "Crash", ["Bug"]) == "fix/eng-2-crash"
     assert skill_script("/r", "p:s", "", "b", True, False) == (
         "#!/bin/bash\ncd /r || exit 1\ngit switch b 2>/dev/null || git switch -c b || exit 1\nclaude /p:s\ngit push -u origin b\n")
     assert skill_script("/r", "s", "A-1; x", "feat/x", False, True) == (
@@ -714,6 +714,8 @@ def run_gui():
         def save_config(self):
             try:
                 CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+                CONFIG_FILE.touch(mode=0o600)
+                CONFIG_FILE.chmod(0o600)
                 CONFIG_FILE.write_text(json.dumps(self.config))
             except OSError:
                 pass
@@ -932,26 +934,40 @@ def run_gui():
             dialog.run()
             dialog.destroy()
 
-        def update_from_github(self, *_, silent=False):
-            def git(*args):
-                return subprocess.run(["git", "-C", str(REPO_DIR), *args], capture_output=True, text=True)
+        def git(self, *args):
+            return subprocess.run(["git", "-C", str(REPO_DIR), *args], capture_output=True, text=True)
 
+        def update_from_github(self, *_, silent=False):
             def work():
-                pull = git("-c", "pull.rebase=false", "pull", "--ff-only")
-                head = git("rev-parse", "HEAD").stdout.strip()
-                GLib.idle_add(self.update_done, pull.returncode == 0, head != STARTED_COMMIT, (pull.stdout + pull.stderr)[-1500:], silent)
+                fetch = self.git("fetch", "--quiet")
+                log = self.git("log", "--oneline", "HEAD..@{upstream}")
+                ok = fetch.returncode == 0 and log.returncode == 0
+                output = (fetch.stdout + fetch.stderr + log.stderr)[-1500:]
+                GLib.idle_add(self.update_checked, ok, log.stdout.strip(), output, silent)
 
             threading.Thread(target=work, daemon=True).start()
 
-        def update_done(self, ok, changed, output, silent):
-            if ok and changed:
-                os.execv(sys.executable, [sys.executable, *sys.argv])
-            if silent:
+        def update_checked(self, ok, incoming, output, silent):
+            if not ok:
+                if not silent:
+                    self.show_message(Gtk.MessageType.ERROR, "Échec de la mise à jour", output)
                 return False
-            if ok:
+            if incoming:
+                dialog = Gtk.MessageDialog(transient_for=self.win, message_type=Gtk.MessageType.QUESTION,
+                                           buttons=Gtk.ButtonsType.OK_CANCEL, text="Mise à jour disponible")
+                dialog.format_secondary_text(f"Nouveaux commits sur GitHub :\n\n{incoming[:1500]}\n\nL'overlay sera relancé.")
+                answer = dialog.run()
+                dialog.destroy()
+                if answer != Gtk.ResponseType.OK:
+                    return False
+                merge = self.git("merge", "--ff-only", "@{upstream}")
+                if merge.returncode != 0:
+                    self.show_message(Gtk.MessageType.ERROR, "Échec de la mise à jour", (merge.stdout + merge.stderr)[-1500:])
+                    return False
+            if self.git("rev-parse", "HEAD").stdout.strip() != STARTED_COMMIT:
+                os.execv(sys.executable, [sys.executable, *sys.argv])
+            if not silent:
                 self.show_message(Gtk.MessageType.INFO, "Déjà à jour", "Aucune nouveauté sur GitHub.")
-            else:
-                self.show_message(Gtk.MessageType.ERROR, "Échec de la mise à jour", output)
             return False
 
         def refresh_quota(self, *_):

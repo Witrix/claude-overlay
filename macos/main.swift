@@ -412,7 +412,7 @@ final class ArtifactScanner {
             for line in chunk.split(separator: 0x0A) where line.range(of: marker) != nil {
                 guard let o = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
                       let r = o["toolUseResult"] as? [String: Any],
-                      let link = r["url"] as? String, link.contains("/artifact/") else { continue }
+                      let link = r["url"] as? String, link.hasPrefix("https://claude.ai/"), link.contains("/artifact/") else { continue }
                 let date = parseDate(o["timestamp"]) ?? m
                 if let old = byURL[link], old.date > date { continue }
                 let file = ((r["path"] as? String ?? link) as NSString).lastPathComponent
@@ -959,46 +959,71 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let built = Bundle.main.object(forInfoDictionaryKey: "ClaudeOverlayCommit") as? String ?? ""
         updateItem.title = "Mise à jour…"
         updateItem.action = nil
-        let script = """
-        set -e
-        cd "$1"
-        git -c pull.rebase=false pull --ff-only 2>&1
-        if [ "$(git rev-parse HEAD)" = "$2" ]; then echo __UP_TO_DATE__; exit 0; fi
-        ./macos/build.sh 2>&1
-        echo __UPDATED__
-        """
+        let finish = {
+            self.updateItem.title = "Mettre à jour depuis GitHub"
+            self.updateItem.action = #selector(self.updateFromGitHub)
+        }
         DispatchQueue.global().async {
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            p.arguments = ["-c", script, "update", repo, built]
-            let pipe = Pipe()
-            p.standardOutput = pipe
-            p.standardError = pipe
-            var output = ""
-            if (try? p.run()) != nil {
-                output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                p.waitUntilExit()
-            }
-            let ok = p.terminationStatus == 0
+            let check = self.shell("set -e\ncd \"$1\"\ngit fetch --quiet 2>&1\ngit log --oneline 'HEAD..@{upstream}' 2>&1", [repo])
+            let head = self.shell("git -C \"$1\" rev-parse HEAD", [repo]).output.trimmingCharacters(in: .whitespacesAndNewlines)
             DispatchQueue.main.async {
-                self.updateItem.title = "Mettre à jour depuis GitHub"
-                self.updateItem.action = #selector(self.updateFromGitHub)
-                if ok && output.contains("__UPDATED__") {
-                    let app = URL(fileURLWithPath: repo).appendingPathComponent("macos/ClaudeOverlay.app").path
-                    let relaunch = Process()
-                    relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-                    relaunch.arguments = ["-c", "sleep 1; open \"$0\"", app]
-                    try? relaunch.run()
-                    NSApp.terminate(nil)
-                } else if silent {
+                let incoming = check.output.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard check.ok else {
+                    finish()
+                    if !silent { self.showAlert("Échec de la mise à jour", String(check.output.suffix(1500))) }
                     return
-                } else if ok {
-                    self.showAlert("Déjà à jour", "Aucune nouveauté sur GitHub.")
-                } else {
-                    self.showAlert("Échec de la mise à jour", String(output.suffix(1500)))
+                }
+                if incoming.isEmpty && head == built {
+                    finish()
+                    if !silent { self.showAlert("Déjà à jour", "Aucune nouveauté sur GitHub.") }
+                    return
+                }
+                if !incoming.isEmpty && !self.confirmUpdate(incoming) {
+                    finish()
+                    return
+                }
+                let quiet = silent && incoming.isEmpty
+                DispatchQueue.global().async {
+                    let build = self.shell("set -e\ncd \"$1\"\ngit merge --ff-only '@{upstream}' 2>&1\n./macos/build.sh 2>&1", [repo])
+                    DispatchQueue.main.async {
+                        finish()
+                        guard build.ok else {
+                            if !quiet { self.showAlert("Échec de la mise à jour", String(build.output.suffix(1500))) }
+                            return
+                        }
+                        let app = URL(fileURLWithPath: repo).appendingPathComponent("macos/ClaudeOverlay.app").path
+                        let relaunch = Process()
+                        relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
+                        relaunch.arguments = ["-c", "sleep 1; open \"$0\"", app]
+                        try? relaunch.run()
+                        NSApp.terminate(nil)
+                    }
                 }
             }
         }
+    }
+
+    func shell(_ script: String, _ args: [String]) -> (ok: Bool, output: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = ["-c", script, "update"] + args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        guard (try? p.run()) != nil else { return (false, "") }
+        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        p.waitUntilExit()
+        return (p.terminationStatus == 0, output)
+    }
+
+    func confirmUpdate(_ commits: String) -> Bool {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Mise à jour disponible"
+        alert.informativeText = "Nouveaux commits sur GitHub :\n\n\(String(commits.prefix(1500)))\n\nL'app sera recompilée puis relancée."
+        alert.addButton(withTitle: "Mettre à jour")
+        alert.addButton(withTitle: "Plus tard")
+        return alert.runModal() == .alertFirstButtonReturn
     }
 
     func showAlert(_ title: String, _ text: String) {
@@ -1127,9 +1152,9 @@ if CommandLine.arguments.contains("--dump") {
     sem.wait()
     precondition(quotaLevel(79.9) == 0 && quotaLevel(80) == 80 && quotaLevel(96) == 95)
     if CommandLine.arguments.contains("--notify") { notify("Quota Claude : test \"x\"", "80 % utilisés"); sleep(1) }
-    precondition(issueBranch(linearBranch: "amazin/myc-1-add-x", title: "Add x", labels: ["Feature"]) == "feat/myc-1-add-x")
-    precondition(issueBranch(linearBranch: "amazin/myc-2-crash", title: "Crash", labels: ["Bug"]) == "fix/myc-2-crash")
-    precondition(issueBranch(linearBranch: "myc-3-prefix", title: "Fix the prefix", labels: []) == "fix/myc-3-prefix")
+    precondition(issueBranch(linearBranch: "jane/eng-1-add-x", title: "Add x", labels: ["Feature"]) == "feat/eng-1-add-x")
+    precondition(issueBranch(linearBranch: "jane/eng-2-crash", title: "Crash", labels: ["Bug"]) == "fix/eng-2-crash")
+    precondition(issueBranch(linearBranch: "eng-3-prefix", title: "Fix the prefix", labels: []) == "fix/eng-3-prefix")
     precondition(skillScript(repo: "/r", skill: "s", args: "A-1", branch: "feat/x", push: false, worktree: true)
         == "#!/bin/zsh\ncd '/r' || exit 1\n[ -d '/r-worktrees/feat-x' ] || git worktree add '/r-worktrees/feat-x' 'feat/x' 2>/dev/null || git worktree add -b 'feat/x' '/r-worktrees/feat-x' || exit 1\ncd '/r-worktrees/feat-x' || exit 1\nclaude '/s A-1'\n")
     precondition(shq("a'b") == "'a'\\''b'")
