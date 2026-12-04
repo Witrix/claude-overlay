@@ -24,7 +24,7 @@ PROJECTS_DIR = CLAUDE_DIR / "projects"
 SESSIONS_DIR = CLAUDE_DIR / "sessions"
 REPO_DIR = Path(__file__).resolve().parent.parent
 VERSION = "dev"
-UPDATE_REPO = "Witrix/claude-overlay"
+UPDATE_REPO = "Witrix/work-overlay"
 UPDATE_PUBLIC_KEY = "fMlBrVMV8y2LBfwMYPm1ChQGfmg6HfFxczQkEWa6e1c="
 UPDATE_ARCHIVE = "claude-overlay-linux.tar.gz"
 UPDATE_FILES = {"linux/claude_overlay.py": Path(__file__).resolve(), "clean-worktrees.sh": REPO_DIR / "clean-worktrees.sh"}

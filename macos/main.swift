@@ -8,7 +8,7 @@ let claudeDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathCom
 let projectsDir = claudeDir.appendingPathComponent("projects")
 let sessionsDir = claudeDir.appendingPathComponent("sessions")
 
-let updateRepo = "Witrix/claude-overlay"
+let updateRepo = "Witrix/work-overlay"
 let updatePublicKey = "fMlBrVMV8y2LBfwMYPm1ChQGfmg6HfFxczQkEWa6e1c="
 
 struct Release {
