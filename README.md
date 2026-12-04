@@ -31,6 +31,34 @@ The token is read from the macOS keychain: on first launch, allow access to
 `Claude Code-credentials`. The ✨ menu bar icon shows/hides the panel, toggles click-through and
 collapses it. Drag the panel to move it.
 
+The same menu opens from the `⋯` button in the panel header. It also has:
+
+- **Derniers artifacts**: the 15 artifacts published most recently in the last 30 days, read from
+  your local transcripts. Click one to open it in the browser. An artifact deleted on claude.ai
+  still shows.
+- **Lancer un skill**: your skills, grouped by plugin. Pick one, then choose the repo, optional
+  arguments, an optional Linear issue and an optional branch. Claude Code opens in Terminal in that
+  repo, on that branch (created if needed), and runs `/plugin:skill <issue> <arguments>`. Tick
+  "Pousser la branche" to run `git push -u origin <branch>` when Claude exits; it pushes the commits
+  that exist then, it does not commit for you.
+
+To list your Linear issues (assigned to you, started or to do) in that dialog, create a personal
+API key (Linear → Settings → Security & access) and store it once:
+
+```sh
+security add-generic-password -s claude-overlay-linear -a "$USER" -w
+```
+
+Picking an issue adds its identifier to the arguments and fills the branch with Linear's branch
+name for it.
+
+Other behaviours:
+
+- **Click a session** to bring its app to the front. VS Code opens the window of the session's
+  folder; Terminal and other apps are raised, not the exact tab.
+- **Quota notifications**: a notification with a sound when a quota crosses 80 %, then 95 %. macOS
+  shows them under "Script Editor"; allow its notifications in System Settings if none appear.
+
 ## Linux
 
 Python 3 + GTK 3.

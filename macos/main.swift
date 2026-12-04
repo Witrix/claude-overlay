@@ -26,6 +26,7 @@ struct SessionRow: Identifiable, Equatable {
     let tokens5h: Int
     let pid: Int32
     let agents: [AgentRow]
+    let cwd: String
 }
 
 struct QuotaRow: Identifiable, Equatable, Codable {
@@ -261,7 +262,8 @@ final class SessionScanner {
                                    updated: updated,
                                    tokens5h: ledger.total(since: now.addingTimeInterval(-5 * 3600), session: sid),
                                    pid: Int32(pid),
-                                   agents: agentRows))
+                                   agents: agentRows,
+                                   cwd: cwd))
         }
         return rows.sorted {
             if ($0.status == "busy") != ($1.status == "busy") { return $0.status == "busy" }
@@ -270,20 +272,54 @@ final class SessionScanner {
     }
 }
 
+func keychain(_ service: String) -> Data {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+    p.arguments = ["find-generic-password", "-s", service, "-w"]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = Pipe()
+    guard (try? p.run()) != nil else { return Data() }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return data
+}
+
+struct LinearIssue {
+    let id: String
+    let title: String
+    let branch: String
+}
+
+let linearService = "claude-overlay-linear"
+
+func fetchLinearIssues(done: @escaping ([LinearIssue]?) -> Void) {
+    let key = String(decoding: keychain(linearService), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !key.isEmpty else { return done(nil) }
+    var req = URLRequest(url: URL(string: "https://api.linear.app/graphql")!)
+    req.httpMethod = "POST"
+    req.setValue(key, forHTTPHeaderField: "Authorization")
+    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    req.timeoutInterval = 15
+    let query = "{ viewer { assignedIssues(first: 40, orderBy: updatedAt, filter: { state: { type: { in: [\"started\", \"unstarted\"] } } }) { nodes { identifier title branchName } } } }"
+    req.httpBody = try? JSONSerialization.data(withJSONObject: ["query": query])
+    URLSession.shared.dataTask(with: req) { data, _, _ in
+        guard let data,
+              let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let nodes = ((o["data"] as? [String: Any])?["viewer"] as? [String: Any])?["assignedIssues"] as? [String: Any],
+              let list = nodes["nodes"] as? [[String: Any]] else { return done(nil) }
+        done(list.compactMap {
+            guard let id = $0["identifier"] as? String else { return nil }
+            return LinearIssue(id: id, title: $0["title"] as? String ?? "", branch: $0["branchName"] as? String ?? "")
+        })
+    }.resume()
+}
+
 final class QuotaFetcher {
     private var token: String?
 
     private func readToken() -> String? {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
-        p.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = Pipe()
-        guard (try? p.run()) != nil else { return nil }
-        let data = pipe.fileHandleForReading.readDataToEndOfFile()
-        p.waitUntilExit()
-        guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        guard let o = try? JSONSerialization.jsonObject(with: keychain("Claude Code-credentials")) as? [String: Any],
               let oauth = o["claudeAiOauth"] as? [String: Any] else { return nil }
         return oauth["accessToken"] as? String
     }
@@ -327,6 +363,128 @@ final class QuotaFetcher {
     }
 }
 
+struct Artifact {
+    let url: String
+    let title: String
+    let date: Date
+}
+
+final class ArtifactScanner {
+    private var offsets: [String: UInt64] = [:]
+    private var byURL: [String: Artifact] = [:]
+    private let marker = Data("\"url\":\"https://claude.ai/".utf8)
+
+    func scan() -> [Artifact] {
+        let cutoff = Date().addingTimeInterval(-30 * 86400)
+        guard let en = FileManager.default.enumerator(at: projectsDir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { return [] }
+        for case let url as URL in en where url.pathExtension == "jsonl" {
+            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            guard let m = vals?.contentModificationDate, m >= cutoff else { continue }
+            let size = UInt64(vals?.fileSize ?? 0)
+            var off = offsets[url.path] ?? 0
+            if size < off { off = 0 }
+            if size == off { continue }
+            guard let h = try? FileHandle(forReadingFrom: url) else { continue }
+            try? h.seek(toOffset: off)
+            let data = (try? h.readToEnd()) ?? Data()
+            try? h.close()
+            guard let lastNL = data.lastIndex(of: 0x0A) else { continue }
+            let chunk = data[data.startIndex...lastNL]
+            offsets[url.path] = off + UInt64(chunk.count)
+            for line in chunk.split(separator: 0x0A) where line.range(of: marker) != nil {
+                guard let o = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                      let r = o["toolUseResult"] as? [String: Any],
+                      let link = r["url"] as? String, link.contains("/artifact/") else { continue }
+                let date = parseDate(o["timestamp"]) ?? m
+                if let old = byURL[link], old.date > date { continue }
+                let file = ((r["path"] as? String ?? link) as NSString).lastPathComponent
+                byURL[link] = Artifact(url: link, title: r["title"] as? String ?? byURL[link]?.title ?? file, date: date)
+            }
+        }
+        return Array(byURL.values.sorted { $0.date > $1.date }.prefix(15))
+    }
+}
+
+func listSkills() -> [(plugin: String, skills: [String])] {
+    var roots: [(String, URL)] = [("anthropic-skills", claudeDir.appendingPathComponent("skills"))]
+    if let data = try? Data(contentsOf: claudeDir.appendingPathComponent("plugins/installed_plugins.json")),
+       let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let plugins = o["plugins"] as? [String: [[String: Any]]] {
+        for (key, installs) in plugins {
+            guard let path = installs.first?["installPath"] as? String else { continue }
+            roots.append((String(key.split(separator: "@").first ?? ""), URL(fileURLWithPath: path).appendingPathComponent("skills")))
+        }
+    }
+    var out: [(plugin: String, skills: [String])] = []
+    for (plugin, root) in roots {
+        var names = Set<String>()
+        guard let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) else { continue }
+        for case let f as URL in en where f.lastPathComponent == "SKILL.md" {
+            if f.path.contains("/deprecated/") || f.path.contains("/in-progress/") { continue }
+            names.insert(f.deletingLastPathComponent().lastPathComponent)
+        }
+        if !names.isEmpty { out.append((plugin, names.sorted())) }
+    }
+    return out.sorted { $0.plugin < $1.plugin }
+}
+
+func recentProjects() -> [String] {
+    var seen = Set<String>()
+    return readTail(claudeDir.appendingPathComponent("history.jsonl"), bytes: 400_000).reversed()
+        .compactMap { $0["project"] as? String }
+        .filter { seen.insert($0).inserted && FileManager.default.fileExists(atPath: $0 + "/.git") }
+}
+
+func shq(_ s: String) -> String { "'" + s.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+
+func validBranch(_ b: String) -> Bool {
+    !b.hasPrefix("-") && b.range(of: "^[A-Za-z0-9._/-]+$", options: .regularExpression) != nil
+}
+
+func skillScript(repo: String, skill: String, args: String, branch: String, push: Bool) -> String {
+    var lines = ["#!/bin/zsh", "cd \(shq(repo)) || exit 1"]
+    if !branch.isEmpty {
+        lines.append("git switch \(shq(branch)) 2>/dev/null || git switch -c \(shq(branch)) || exit 1")
+    }
+    lines.append("claude \(shq(args.isEmpty ? "/\(skill)" : "/\(skill) \(args)"))")
+    if push && !branch.isEmpty { lines.append("git push -u origin \(shq(branch))") }
+    return lines.joined(separator: "\n") + "\n"
+}
+
+func ownerApp(_ pid: pid_t) -> NSRunningApplication? {
+    var p = pid
+    while p > 1 {
+        if let a = NSRunningApplication(processIdentifier: p), a.activationPolicy == .regular { return a }
+        var info = proc_bsdinfo()
+        guard proc_pidinfo(p, PROC_PIDTBSDINFO, 0, &info, Int32(MemoryLayout<proc_bsdinfo>.size)) > 0 else { return nil }
+        p = pid_t(info.pbi_ppid)
+    }
+    return nil
+}
+
+// ponytail: VS Code gets the window of the session's folder, other apps are only brought to front
+// (not the exact tab); per-terminal AppleScript by tty if that matters.
+func focusSession(_ s: SessionRow) {
+    guard let app = ownerApp(s.pid) else { return }
+    if let bundle = app.bundleURL, app.bundleIdentifier?.hasPrefix("com.microsoft.VSCode") == true {
+        NSWorkspace.shared.open([URL(fileURLWithPath: s.cwd)], withApplicationAt: bundle, configuration: NSWorkspace.OpenConfiguration())
+    } else {
+        app.activate(options: [.activateAllWindows])
+    }
+}
+
+func quotaLevel(_ pct: Double) -> Int { pct >= 95 ? 95 : pct >= 80 ? 80 : 0 }
+
+// ponytail: osascript notification (shown under Script Editor, no permission setup);
+// UNUserNotificationCenter if it needs its own icon or actions.
+func notify(_ title: String, _ text: String) {
+    func q(_ s: String) -> String { "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\"" }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    p.arguments = ["-e", "display notification \(q(text)) with title \(q(title)) sound name \"Glass\""]
+    try? p.run()
+}
+
 func fmtTokens(_ n: Int) -> String {
     if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
     if n >= 1_000 { return String(format: "%.0fk", Double(n) / 1_000) }
@@ -337,7 +495,8 @@ func fmtAge(_ d: Date, _ now: Date) -> String {
     let s = Int(max(0, now.timeIntervalSince(d)))
     if s < 60 { return "\(s)s" }
     if s < 3600 { return "\(s / 60) min" }
-    return "\(s / 3600) h"
+    if s < 48 * 3600 { return "\(s / 3600) h" }
+    return "\(s / 86400) j"
 }
 
 func fmtReset(_ d: Date?, _ now: Date) -> String {
@@ -474,6 +633,9 @@ struct SessionView: View {
         }
         .padding(8)
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06)))
+        .contentShape(Rectangle())
+        .onTapGesture { focusSession(s) }
+        .help("Cliquer pour afficher la fenêtre de cette session")
     }
 }
 
@@ -492,6 +654,10 @@ struct OverlayView: View {
                 Spacer()
                 Text("5h \(fmtTokens(store.tokens5h)) · jour \(fmtTokens(store.tokensToday))")
                     .font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+                Button { (NSApp.delegate as? AppDelegate)?.showMenu() } label: {
+                    Image(systemName: "ellipsis.circle").font(.system(size: 11, weight: .bold))
+                }
+                .buttonStyle(.plain)
                 Button { store.collapsed.toggle() } label: {
                     Image(systemName: store.collapsed ? "chevron.down" : "chevron.up").font(.system(size: 10, weight: .bold))
                 }
@@ -521,7 +687,30 @@ final class FirstMouseHostingView<C: View>: NSHostingView<C> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
+    let artifactScanner = ArtifactScanner()
+    var artifacts: [Artifact] = []
+    let artifactsMenu = NSMenu()
+    let skillsMenu = NSMenu()
+    var linearIssues: [LinearIssue]?
+    var quotaLevels: [String: Int]?
+    var nextExtras = Date.distantPast
+
+    func notifyQuotas(_ rows: [QuotaRow]) {
+        let levels = Dictionary(rows.map { ($0.id, quotaLevel($0.pct)) }, uniquingKeysWith: max)
+        if let old = quotaLevels {
+            for q in rows where (levels[q.id] ?? 0) > (old[q.id] ?? 0) {
+                notify("Quota Claude : \(q.label)", "\(Int(q.pct.rounded())) % utilisés \(fmtReset(q.resetsAt, Date()))")
+            }
+        }
+        quotaLevels = levels
+    }
+    weak var branchField: NSTextField?
+
+    @objc func linearPicked(_ sender: NSPopUpButton) {
+        let i = sender.indexOfSelectedItem - 1
+        if let issues = linearIssues, issues.indices.contains(i) { branchField?.stringValue = issues[i].branch }
+    }
     let store = Store()
     var panel: NSPanel!
     var hosting: FirstMouseHostingView<OverlayView>!
@@ -568,6 +757,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         menu.addItem(withTitle: "Rafraîchir les quotas", action: #selector(refreshQuota), keyEquivalent: "")
         updateItem = menu.addItem(withTitle: "Mettre à jour depuis GitHub", action: #selector(updateFromGitHub), keyEquivalent: "")
         menu.addItem(.separator())
+        for (title, sub) in [("Derniers artifacts", artifactsMenu), ("Lancer un skill", skillsMenu)] {
+            sub.delegate = self
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
+        }
+        menu.addItem(.separator())
         menu.addItem(withTitle: "Quitter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         statusItem.menu = menu
 
@@ -576,6 +770,97 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         tick()
         runUpdate(silent: true)
         Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.tick() }
+    }
+
+    func showMenu() {
+        statusItem.menu?.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        if menu === artifactsMenu {
+            let now = Date()
+            for a in artifacts {
+                let item = menu.addItem(withTitle: "\(shorten(a.title, 60))  ·  \(fmtAge(a.date, now))", action: #selector(openArtifact(_:)), keyEquivalent: "")
+                item.representedObject = a.url
+            }
+            if artifacts.isEmpty { menu.addItem(withTitle: "Aucun artifact sur 30 jours", action: nil, keyEquivalent: "") }
+        } else {
+            for group in listSkills() {
+                let sub = NSMenu()
+                for name in group.skills {
+                    let item = sub.addItem(withTitle: name, action: #selector(runSkill(_:)), keyEquivalent: "")
+                    item.representedObject = "\(group.plugin):\(name)"
+                }
+                menu.addItem(withTitle: group.plugin, action: nil, keyEquivalent: "").submenu = sub
+            }
+        }
+    }
+
+    @objc func openArtifact(_ sender: NSMenuItem) {
+        if let s = sender.representedObject as? String, let url = URL(string: s) { NSWorkspace.shared.open(url) }
+    }
+
+    @objc func runSkill(_ sender: NSMenuItem) {
+        guard let skill = sender.representedObject as? String else { return }
+        var repos = recentProjects()
+        if let last = UserDefaults.standard.string(forKey: "skillRepo"), let i = repos.firstIndex(of: last) {
+            repos.insert(repos.remove(at: i), at: 0)
+        }
+        let popup = NSPopUpButton()
+        popup.addItems(withTitles: repos + ["Autre dossier…"])
+        let args = NSTextField()
+        args.placeholderString = "Arguments (optionnel)"
+        let branch = NSTextField()
+        branch.placeholderString = "Branche (vide = branche courante)"
+        let push = NSButton(checkboxWithTitle: "Pousser la branche quand Claude se termine", target: nil, action: nil)
+        let issues = linearIssues ?? []
+        let linear = NSPopUpButton()
+        linear.addItem(withTitle: linearIssues == nil ? "Linear indisponible (clé « \(linearService) » du trousseau)" : "Aucune tâche Linear")
+        linear.addItems(withTitles: issues.map { "\($0.id) — \(shorten($0.title, 50))" })
+        linear.target = self
+        linear.action = #selector(linearPicked(_:))
+        branchField = branch
+        let stack = NSStackView(views: [popup, linear, args, branch, push])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.frame = NSRect(x: 0, y: 0, width: 380, height: 150)
+        for v in [popup, linear, args, branch] { v.widthAnchor.constraint(equalToConstant: 380).isActive = true }
+
+        let alert = NSAlert()
+        alert.messageText = "/\(skill)"
+        alert.informativeText = "Ouvre Claude Code dans le Terminal, dans le dossier choisi."
+        alert.accessoryView = stack
+        alert.addButton(withTitle: "Lancer")
+        alert.addButton(withTitle: "Annuler")
+        alert.window.initialFirstResponder = args
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        var repo = popup.titleOfSelectedItem ?? ""
+        if popup.indexOfSelectedItem == repos.count {
+            let open = NSOpenPanel()
+            open.canChooseDirectories = true
+            open.canChooseFiles = false
+            guard open.runModal() == .OK, let u = open.url else { return }
+            repo = u.path
+        }
+        let b = branch.stringValue.trimmingCharacters(in: .whitespaces)
+        guard b.isEmpty || validBranch(b) else {
+            let err = NSAlert()
+            err.messageText = "Nom de branche invalide : \(b)"
+            err.runModal()
+            return
+        }
+        UserDefaults.standard.set(repo, forKey: "skillRepo")
+        let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("claude-overlay-skill.command")
+        let picked = linear.indexOfSelectedItem - 1
+        let allArgs = ((issues.indices.contains(picked) ? [issues[picked].id] : []) + [args.stringValue])
+            .filter { !$0.isEmpty }.joined(separator: " ")
+        let script = skillScript(repo: repo, skill: skill, args: allArgs, branch: b, push: push.state == .on)
+        guard (try? script.write(to: file, atomically: true, encoding: .utf8)) != nil else { return }
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+        NSWorkspace.shared.open(file)
     }
 
     @objc func toggleVisible() {
@@ -683,6 +968,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         store.quotas = rows
         store.quotaUpdated = updated
         updateStatusTitle(rows)
+        notifyQuotas(rows)
     }
 
     func loadCachedQuotas() {
@@ -724,6 +1010,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func tick() {
         let now = Date()
+        if now >= nextExtras {
+            nextExtras = now.addingTimeInterval(60)
+            queue.async {
+                let found = self.artifactScanner.scan()
+                DispatchQueue.main.async { self.artifacts = found }
+                fetchLinearIssues { issues in DispatchQueue.main.async { self.linearIssues = issues } }
+            }
+        }
         if now >= nextQuota {
             nextQuota = now.addingTimeInterval(3600)
             queue.async {
@@ -768,9 +1062,25 @@ if CommandLine.arguments.contains("--dump") {
     print("tokens 5h:", fmtTokens(ledger.total(since: now.addingTimeInterval(-5 * 3600))),
           "today:", fmtTokens(ledger.total(since: Calendar.current.startOfDay(for: now))))
     for s in SessionScanner().scan(ledger: ledger, now: now) {
-        print("[\(s.status)] \(s.project) — \(s.title) — \(s.activity) (\(fmtAge(s.updated, now)), \(fmtTokens(s.tokens5h)))")
+        print("[\(s.status)] \(ownerApp(s.pid)?.localizedName ?? "?") · \(s.project) — \(s.title) — \(s.activity) (\(fmtAge(s.updated, now)), \(fmtTokens(s.tokens5h)))")
         for a in s.agents { print("   ↳ \(a.label) [\(a.kind)] \(a.activity)") }
     }
+    for a in ArtifactScanner().scan() { print("artifact: \(a.title) (\(fmtAge(a.date, now))) \(a.url)") }
+    for g in listSkills() { print("skills \(g.plugin): \(g.skills.joined(separator: ", "))") }
+    print("repos:", recentProjects().joined(separator: ", "))
+    let sem = DispatchSemaphore(value: 0)
+    fetchLinearIssues { issues in
+        print("linear:", issues.map { "\($0.count) issues" } ?? "unavailable")
+        for i in issues ?? [] { print("   \(i.id) — \(shorten(i.title, 50)) [\(i.branch)]") }
+        sem.signal()
+    }
+    sem.wait()
+    precondition(quotaLevel(79.9) == 0 && quotaLevel(80) == 80 && quotaLevel(96) == 95)
+    if CommandLine.arguments.contains("--notify") { notify("Quota Claude : test \"x\"", "80 % utilisés"); sleep(1) }
+    precondition(shq("a'b") == "'a'\\''b'")
+    precondition(validBranch("feat/x-1") && !validBranch("-f") && !validBranch("a b") && !validBranch("a;b"))
+    precondition(skillScript(repo: "/r", skill: "p:s", args: "", branch: "b", push: true)
+        == "#!/bin/zsh\ncd '/r' || exit 1\ngit switch 'b' 2>/dev/null || git switch -c 'b' || exit 1\nclaude '/p:s'\ngit push -u origin 'b'\n")
     exit(0)
 }
 
