@@ -11,6 +11,18 @@ let sessionsDir = claudeDir.appendingPathComponent("sessions")
 let updateRepo = "Witrix/work-overlay"
 let updatePublicKey = "fMlBrVMV8y2LBfwMYPm1ChQGfmg6HfFxczQkEWa6e1c="
 
+func usesEnglish() -> Bool {
+    switch UserDefaults.standard.string(forKey: "language") {
+    case "fr": return false
+    case "en": return true
+    default: return !(Locale.preferredLanguages.first ?? "en").hasPrefix("fr")
+    }
+}
+
+var english = usesEnglish()
+
+func t(_ fr: String, _ en: String) -> String { english ? en : fr }
+
 struct Release {
     let version: String
     let notes: String
@@ -75,9 +87,9 @@ func latestRelease() -> (release: Release?, error: String) {
           let o = try? JSONSerialization.jsonObject(with: r.data) as? [String: Any],
           let tag = o["tag_name"] as? String else {
         switch r.status {
-        case 0: return (nil, "GitHub est injoignable.")
-        case 404: return (nil, "Aucune release publiée.")
-        default: return (nil, "GitHub a répondu HTTP \(r.status).")
+        case 0: return (nil, t("GitHub est injoignable.", "GitHub is unreachable."))
+        case 404: return (nil, t("Aucune release publiée.", "No release published."))
+        default: return (nil, t("GitHub a répondu HTTP \(r.status).", "GitHub answered HTTP \(r.status)."))
         }
     }
     var assets: [String: URL] = [:]
@@ -92,15 +104,15 @@ func latestRelease() -> (release: Release?, error: String) {
 
 func installRelease(_ release: Release, over bundle: URL) -> String? {
     guard let zipURL = release.assets["WorkOverlay.zip"], let sigURL = release.assets["WorkOverlay.zip.sig"] else {
-        return "La release ne contient pas WorkOverlay.zip et sa signature."
+        return t("La release ne contient pas WorkOverlay.zip et sa signature.", "The release has no WorkOverlay.zip and its signature.")
     }
     let zip = httpGet(zipURL, accept: "application/octet-stream")
     let sig = httpGet(sigURL, accept: "application/octet-stream")
     guard zip.status == 200, sig.status == 200 else {
-        return "Téléchargement impossible (HTTP \(zip.status) / \(sig.status))."
+        return t("Téléchargement impossible (HTTP \(zip.status) / \(sig.status)).", "Download failed (HTTP \(zip.status) / \(sig.status)).")
     }
     guard validSignature(sig.data, for: zip.data) else {
-        return "Signature invalide : mise à jour refusée."
+        return t("Signature invalide : mise à jour refusée.", "Invalid signature: update refused.")
     }
     let fm = FileManager.default
     do {
@@ -112,10 +124,10 @@ func installRelease(_ release: Release, over bundle: URL) -> String? {
         let app = tmp.appendingPathComponent("WorkOverlay.app")
         let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
         guard unzip.ok, fm.fileExists(atPath: app.appendingPathComponent("Contents/MacOS/WorkOverlay").path) else {
-            return "Archive illisible."
+            return t("Archive illisible.", "Unreadable archive.")
         }
         guard info?["CFBundleShortVersionString"] as? String == release.version else {
-            return "L'archive ne correspond pas à la version annoncée."
+            return t("L'archive ne correspond pas à la version annoncée.", "The archive does not match the announced version.")
         }
         _ = try fm.replaceItemAt(bundle, withItemAt: app)
     } catch {
@@ -133,6 +145,33 @@ struct AgentRow: Identifiable, Equatable {
     let updated: Date
 }
 
+struct GitInfo: Equatable {
+    let branch: String
+    let files: Int
+    let added: Int
+    let removed: Int
+}
+
+func parseGitInfo(status: String, shortstat: String) -> GitInfo? {
+    var branch = "", oid = "", files = 0
+    for line in status.split(separator: "\n") {
+        if line.hasPrefix("# branch.head ") { branch = String(line.dropFirst(14)) }
+        else if line.hasPrefix("# branch.oid ") { oid = String(line.dropFirst(13)) }
+        else if ["1 ", "2 ", "u ", "? "].contains(where: { line.hasPrefix($0) }) { files += 1 }
+    }
+    if branch.isEmpty { return nil }
+    if branch == "(detached)" { branch = String(oid.prefix(7)) }
+    func count(_ word: String) -> Int {
+        guard let r = shortstat.range(of: "[0-9]+ \(word)", options: .regularExpression) else { return 0 }
+        return Int(shortstat[r].prefix { $0.isNumber }) ?? 0
+    }
+    return GitInfo(branch: branch, files: files, added: count("insertion"), removed: count("deletion"))
+}
+
+func fmtFiles(_ n: Int) -> String {
+    n > 1 ? "\(n) \(t("fichiers", "files"))" : "\(n) \(t("fichier", "file"))"
+}
+
 struct SessionRow: Identifiable, Equatable {
     let id: String
     let name: String
@@ -147,6 +186,7 @@ struct SessionRow: Identifiable, Equatable {
     let cwd: String
     let sessionId: String
     let inExtension: Bool
+    let git: GitInfo?
 }
 
 struct QuotaRow: Identifiable, Equatable, Codable {
@@ -170,6 +210,7 @@ final class Store: ObservableObject {
     }
     @Published var now = Date()
     @Published var caffeinated = false
+    @Published var language = english
     var stopSession: ((SessionRow) -> Void)?
     var toggleCaffeinate: (() -> Void)?
 }
@@ -246,7 +287,7 @@ func lastActivity(_ entries: [[String: Any]]) -> (String, Date?) {
         case "text":
             return ("💬 " + shorten(block["text"] as? String ?? ""), date)
         case "thinking", "redacted_thinking":
-            return ("💭 réfléchit…", date)
+            return ("💭 " + t("réfléchit…", "thinking…"), date)
         default:
             continue
         }
@@ -303,6 +344,21 @@ final class Ledger {
 final class SessionScanner {
     private var transcriptCache: [String: URL] = [:]
     private var titleCache: [String: String] = [:]
+    private var gitCache: [String: (date: Date, info: GitInfo?)] = [:]
+
+    private func git(_ cwd: String, now: Date) -> GitInfo? {
+        if cwd.isEmpty { return nil }
+        if let c = gitCache[cwd], now.timeIntervalSince(c.date) < 30 { return c.info }
+        let base = ["--no-optional-locks", "-C", cwd]
+        let status = run("/usr/bin/git", base + ["status", "--porcelain=v2", "--branch"])
+        var info: GitInfo?
+        if status.ok {
+            let diff = run("/usr/bin/git", base + ["diff", "HEAD", "--shortstat"])
+            info = parseGitInfo(status: status.out, shortstat: diff.ok ? diff.out : "")
+        }
+        gitCache[cwd] = (now, info)
+        return info
+    }
 
     private func transcript(for sid: String) -> URL? {
         if let u = transcriptCache[sid], FileManager.default.fileExists(atPath: u.path) { return u }
@@ -348,7 +404,7 @@ final class SessionScanner {
             rows.append(AgentRow(id: base,
                                  label: m["description"] as? String ?? base,
                                  kind: m["agentType"] as? String ?? "agent",
-                                 activity: running ? act : "✅ terminé",
+                                 activity: running ? act : "✅ " + t("terminé", "done"),
                                  running: running,
                                  updated: updated))
         }
@@ -391,7 +447,8 @@ final class SessionScanner {
                                    agents: agentRows,
                                    cwd: cwd,
                                    sessionId: sid,
-                                   inExtension: o["entrypoint"] as? String == "claude-vscode"))
+                                   inExtension: o["entrypoint"] as? String == "claude-vscode",
+                                   git: git(cwd, now: now)))
         }
         return rows.sorted {
             if ($0.status == "busy") != ($1.status == "busy") { return $0.status == "busy" }
@@ -464,7 +521,7 @@ final class QuotaFetcher {
     func fetch(retry: Bool = true, done: @escaping ([QuotaRow]?, String?, TimeInterval?) -> Void) {
         if token == nil { token = readToken() }
         guard let token else {
-            done(nil, "Token Claude introuvable dans le trousseau", nil)
+            done(nil, t("Token Claude introuvable dans le trousseau", "Claude token not found in the keychain"), nil)
             return
         }
         var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
@@ -482,16 +539,14 @@ final class QuotaFetcher {
             guard code == 200, let data,
                   let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
                 let retryAfter = ((resp as? HTTPURLResponse)?.value(forHTTPHeaderField: "Retry-After")).flatMap(TimeInterval.init)
-                done(nil, code == 429 ? "limite d'appels atteinte" : err?.localizedDescription ?? "HTTP \(code)", retryAfter)
+                done(nil, code == 429 ? t("limite d'appels atteinte", "rate limit reached") : err?.localizedDescription ?? "HTTP \(code)", retryAfter)
                 return
             }
-            let labels = ["five_hour": "Session 5 h", "seven_day": "Semaine", "seven_day_opus": "Semaine Opus",
-                          "seven_day_sonnet": "Semaine Sonnet", "seven_day_oauth_apps": "Semaine apps"]
             let order = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_fable"]
             var rows: [QuotaRow] = []
             for (k, v) in o {
                 guard let d = v as? [String: Any], let u = d["utilization"] as? NSNumber else { continue }
-                rows.append(QuotaRow(id: k, label: labels[k] ?? k.replacingOccurrences(of: "_", with: " "),
+                rows.append(QuotaRow(id: k, label: k.replacingOccurrences(of: "_", with: " "),
                                      pct: u.doubleValue, resetsAt: parseDate(d["resets_at"])))
             }
             for l in o["limits"] as? [[String: Any]] ?? [] {
@@ -500,11 +555,23 @@ final class QuotaFetcher {
                       let p = (l["percent_precise"] ?? l["percent"]) as? NSNumber else { continue }
                 let id = "seven_day_" + name.lowercased()
                 if rows.contains(where: { $0.id == id }) { continue }
-                rows.append(QuotaRow(id: id, label: "Semaine \(name)", pct: p.doubleValue, resetsAt: parseDate(l["resets_at"])))
+                rows.append(QuotaRow(id: id, label: name, pct: p.doubleValue, resetsAt: parseDate(l["resets_at"])))
             }
             rows.sort { (order.firstIndex(of: $0.id) ?? 99, $0.id) < (order.firstIndex(of: $1.id) ?? 99, $1.id) }
             done(rows, nil, nil)
         }.resume()
+    }
+}
+
+func quotaLabel(_ q: QuotaRow) -> String {
+    switch q.id {
+    case "five_hour": return t("Session 5 h", "5 h session")
+    case "seven_day": return t("Semaine", "Week")
+    case "seven_day_oauth_apps": return t("Semaine apps", "Apps week")
+    default:
+        guard q.id.hasPrefix("seven_day_") else { return q.label }
+        let model = q.id.dropFirst("seven_day_".count).replacingOccurrences(of: "_", with: " ").capitalized
+        return t("Semaine \(model)", "\(model) week")
     }
 }
 
@@ -588,26 +655,28 @@ func validBranch(_ b: String) -> Bool {
 
 let routinesFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/work-overlay/routines.json")
 
-let exampleRoutines = """
-[
-  {
-    "name": "Point du matin",
-    "at": "09:00",
-    "days": ["mon", "tue", "wed", "thu", "fri"],
-    "cwd": "~",
-    "prompt": "Résume ce que j'ai fait hier dans mes dépôts git (commits, branches, changements non commités) et dis-moi ce qui reste en cours."
-  },
-  {
-    "name": "Branches à nettoyer",
-    "cwd": "~",
-    "ui": "choices",
-    "model": "haiku",
-    "effort": "low",
-    "prompt": "Dans mes dépôts git, trouve les branches locales déjà fusionnées. Pour chacune, propose la commande git qui la supprime."
-  }
-]
+var exampleRoutines: String {
+    """
+    [
+      {
+        "name": "\(t("Point du matin", "Morning recap"))",
+        "at": "09:00",
+        "days": ["mon", "tue", "wed", "thu", "fri"],
+        "cwd": "~",
+        "prompt": "\(t("Résume ce que j'ai fait hier dans mes dépôts git (commits, branches, changements non commités) et dis-moi ce qui reste en cours.", "Summarize what I did yesterday in my git repositories (commits, branches, uncommitted changes) and tell me what is still in progress."))"
+      },
+      {
+        "name": "\(t("Branches à nettoyer", "Branches to clean up"))",
+        "cwd": "~",
+        "ui": "choices",
+        "model": "haiku",
+        "effort": "low",
+        "prompt": "\(t("Dans mes dépôts git, trouve les branches locales déjà fusionnées. Pour chacune, propose la commande git qui la supprime.", "In my git repositories, find the local branches that are already merged. For each one, suggest the git command that deletes it."))"
+      }
+    ]
 
-"""
+    """
+}
 
 let choicesInstruction = """
 
@@ -634,7 +703,7 @@ func parseChoices(_ data: Data) -> (choices: [Choice]?, error: String) {
     }
     guard (o["is_error"] as? Bool) != true,
           let list = (o["structured_output"] as? [String: Any])?["choices"] as? [[String: Any]] else {
-        return (nil, shorten(o["result"] as? String ?? "réponse sans choix", 200))
+        return (nil, shorten(o["result"] as? String ?? t("réponse sans choix", "answer without choices"), 200))
     }
     return (list.map { c in
         Choice(section: c["section"] as? String ?? "", label: c["label"] as? String ?? "", detail: c["detail"] as? String ?? "",
@@ -734,10 +803,10 @@ func parseWorktrees(_ text: String) -> [Worktree] {
 }
 
 func worktreeStateLabel(_ state: String) -> String {
-    if state.hasPrefix("merged") { return "fusionnée" }
-    if state == "kept: local changes" { return "changements non commités" }
-    if state == "kept: detached HEAD" { return "HEAD détachée" }
-    return "non fusionnée"
+    if state.hasPrefix("merged") { return t("fusionnée", "merged") }
+    if state == "kept: local changes" { return t("changements non commités", "uncommitted changes") }
+    if state == "kept: detached HEAD" { return t("HEAD détachée", "detached HEAD") }
+    return t("non fusionnée", "not merged")
 }
 
 func run(_ tool: String, _ args: [String]) -> (ok: Bool, out: String) {
@@ -821,14 +890,14 @@ func fmtAge(_ d: Date, _ now: Date) -> String {
     if s < 60 { return "\(s)s" }
     if s < 3600 { return "\(s / 60) min" }
     if s < 48 * 3600 { return "\(s / 3600) h" }
-    return "\(s / 86400) j"
+    return "\(s / 86400) \(t("j", "d"))"
 }
 
 func fmtReset(_ d: Date?, _ now: Date) -> String {
     guard let d else { return "" }
     let s = Int(max(0, d.timeIntervalSince(now)))
     let h = s / 3600, m = (s % 3600) / 60
-    if h >= 24 { return "↻ \(h / 24)j \(h % 24)h" }
+    if h >= 24 { return "↻ \(h / 24)\(t("j", "d")) \(h % 24)h" }
     return h > 0 ? "↻ \(h)h\(String(format: "%02d", m))" : "↻ \(m) min"
 }
 
@@ -846,8 +915,8 @@ func statusColor(_ s: String) -> Color {
 
 func statusLabel(_ s: String) -> String {
     switch s {
-    case "busy": return "travaille"
-    case "idle": return "en attente"
+    case "busy": return t("travaille", "working")
+    case "idle": return t("en attente", "waiting")
     default: return s
     }
 }
@@ -885,8 +954,8 @@ struct PulseDot: View {
     }
 }
 
-let placeholderQuotas = [QuotaRow(id: "five_hour", label: "Session 5 h", pct: -1, resetsAt: nil),
-                         QuotaRow(id: "seven_day", label: "Semaine", pct: -1, resetsAt: nil)]
+let placeholderQuotas = [QuotaRow(id: "five_hour", label: "", pct: -1, resetsAt: nil),
+                         QuotaRow(id: "seven_day", label: "", pct: -1, resetsAt: nil)]
 
 struct LoadingRow: View {
     let text: String
@@ -906,7 +975,7 @@ struct QuotaBar: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
-                Text(q.label).font(.system(size: 11, weight: .medium))
+                Text(quotaLabel(q)).font(.system(size: 11, weight: .medium))
                 Spacer()
                 Text(q.pct < 0 ? "– %" : "\(Int(q.pct.rounded())) %").font(.system(size: 11, weight: .semibold)).monospacedDigit()
                 if loading, q.pct < 0 {
@@ -937,7 +1006,7 @@ struct CaffeinateRow: View {
             Button(action: toggle) {
                 HStack(spacing: 5) {
                     Image(systemName: on ? "cup.and.saucer.fill" : "cup.and.saucer").font(.system(size: 11))
-                    Text(on ? "Écran maintenu allumé" : "Garder l'écran allumé").font(.system(size: 11, weight: .medium))
+                    Text(on ? t("Écran maintenu allumé", "Screen kept on") : t("Garder l'écran allumé", "Keep the screen on")).font(.system(size: 11, weight: .medium))
                 }
                 .padding(.horizontal, 8).padding(.vertical, 4)
                 .background(Capsule().fill(on ? Color.orange.opacity(0.3) : Color.white.opacity(0.08)))
@@ -945,7 +1014,7 @@ struct CaffeinateRow: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(on ? Color.orange : Color.primary)
-            .help(on ? "Arrêter caffeinate -d" : "Lancer caffeinate -d (s'arrête avec l'overlay)")
+            .help(on ? t("Arrêter caffeinate -d", "Stop caffeinate -d") : t("Lancer caffeinate -d (s'arrête avec l'overlay)", "Start caffeinate -d (stops with the overlay)"))
             Spacer()
         }
     }
@@ -968,8 +1037,22 @@ struct SessionHeader: View {
             }
             .buttonStyle(.plain)
             .foregroundStyle(.secondary)
-            .help("Arrêter cette session")
+            .help(t("Arrêter cette session", "Stop this session"))
         }
+    }
+}
+
+struct GitLine: View {
+    let g: GitInfo
+    var body: some View {
+        HStack(spacing: 5) {
+            Image(systemName: "arrow.triangle.branch").font(.system(size: 9))
+            Text(g.branch).lineLimit(1).truncationMode(.middle)
+            if g.files > 0 { Text("· " + fmtFiles(g.files)).fixedSize() }
+            if g.added > 0 { Text("+\(g.added)").foregroundStyle(Color.green).fixedSize() }
+            if g.removed > 0 { Text("−\(g.removed)").foregroundStyle(Color.red).fixedSize() }
+        }
+        .font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
     }
 }
 
@@ -980,11 +1063,12 @@ struct SessionView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             SessionHeader(s: s, now: now, onStop: onStop)
+            if let g = s.git { GitLine(g: g) }
             if !s.title.isEmpty {
-                Text(s.title).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+                Text(s.title).font(.system(size: 12, weight: .medium)).lineLimit(1)
             }
             if !s.activity.isEmpty {
-                Text(s.activity).font(.system(size: 11)).lineLimit(2)
+                Text(s.activity).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
             }
             ForEach(s.agents) { a in
                 HStack(alignment: .top, spacing: 6) {
@@ -1008,7 +1092,7 @@ struct SessionView: View {
         .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06)))
         .contentShape(Rectangle())
         .onTapGesture { focusSession(s) }
-        .help("Cliquer pour afficher la fenêtre de cette session")
+        .help(t("Cliquer pour afficher la fenêtre de cette session", "Click to show this session's window"))
     }
 }
 
@@ -1024,7 +1108,7 @@ struct SessionLine: View {
             .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06)))
             .contentShape(Rectangle())
             .onTapGesture { focusSession(s) }
-            .help(s.title.isEmpty ? "Cliquer pour afficher la fenêtre de cette session" : s.title)
+            .help(s.title.isEmpty ? t("Cliquer pour afficher la fenêtre de cette session", "Click to show this session's window") : s.title)
     }
 }
 
@@ -1042,10 +1126,10 @@ struct OverlayView: View {
                 }
                 if store.collapsed, let q = store.quotas.first {
                     Text("\(Int(q.pct.rounded())) %").font(.system(size: 11, weight: .semibold)).foregroundStyle(quotaColor(q.pct))
-                    Text("· \(store.sessions.filter { $0.status == "busy" }.count) actives").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text("· \(store.sessions.filter { $0.status == "busy" }.count) \(t("actives", "active"))").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 Spacer()
-                Text("5h \(fmtTokens(store.tokens5h)) · jour \(fmtTokens(store.tokensToday))")
+                Text("5h \(fmtTokens(store.tokens5h)) · \(t("jour", "day")) \(fmtTokens(store.tokensToday))")
                     .font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
                 Button { (NSApp.delegate as? AppDelegate)?.showMenu() } label: {
                     Image(systemName: "ellipsis.circle").font(.system(size: 12, weight: .bold))
@@ -1058,12 +1142,12 @@ struct OverlayView: View {
                         .frame(width: 28, height: 24).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help(store.collapsed ? "Déplier" : "Réduire")
+                .help(store.collapsed ? t("Déplier", "Expand") : t("Réduire", "Collapse"))
             }
             .padding(.vertical, -4)
             .padding(.trailing, -6)
             if store.collapsed, store.sessionsLoading {
-                LoadingRow(text: "Chargement des sessions…")
+                LoadingRow(text: t("Chargement des sessions…", "Loading sessions…"))
             }
             if store.collapsed, !store.sessions.isEmpty {
                 VStack(spacing: 4) {
@@ -1081,25 +1165,28 @@ struct OverlayView: View {
                             .contentShape(Capsule())
                     }
                     .buttonStyle(.plain)
-                    .help("Déplier pour voir toutes les sessions")
+                    .help(t("Déplier pour voir toutes les sessions", "Expand to see all sessions"))
                     .frame(maxWidth: .infinity)
                 }
             }
             if !store.collapsed {
                 if let err = store.quotaError {
-                    Text(store.quotaUpdated.map { "Quota d'il y a \(fmtAge($0, store.now)) · \(err)" } ?? "Quota indisponible · \(err)")
+                    Text(store.quotaUpdated.map { t("Quota d'il y a \(fmtAge($0, store.now))", "Quota from \(fmtAge($0, store.now)) ago") + " · \(err)" }
+                         ?? t("Quota indisponible", "Quota unavailable") + " · \(err)")
                         .font(.system(size: 10)).foregroundStyle(.orange)
                 }
                 ForEach(store.quotas.isEmpty ? placeholderQuotas : store.quotas) { QuotaBar(q: $0, now: store.now, loading: store.quotasLoading) }
                 CaffeinateRow(on: store.caffeinated, toggle: { store.toggleCaffeinate?() })
                 if store.sessionsLoading {
-                    LoadingRow(text: "Chargement des sessions…")
+                    LoadingRow(text: t("Chargement des sessions…", "Loading sessions…"))
                 } else if store.sessions.isEmpty {
-                    Text("Aucune session Claude ouverte").font(.system(size: 11)).foregroundStyle(.secondary)
+                    Text(t("Aucune session Claude ouverte", "No Claude session open")).font(.system(size: 11)).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity)
                 }
                 ForEach(store.sessions) { SessionView(s: $0, now: store.now, onStop: { store.stopSession?($0) }) }
             }
         }
+        .id(store.language)
         .padding(12)
         .frame(width: 360, alignment: .leading)
         .background(VisualEffect())
@@ -1126,7 +1213,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let levels = Dictionary(rows.map { ($0.id, quotaLevel($0.pct)) }, uniquingKeysWith: max)
         if let old = quotaLevels {
             for q in rows where (levels[q.id] ?? 0) > (old[q.id] ?? 0) {
-                notify("Quota Claude : \(q.label)", "\(Int(q.pct.rounded())) % utilisés \(fmtReset(q.resetsAt, Date()))")
+                notify(t("Quota Claude : \(quotaLabel(q))", "Claude quota: \(quotaLabel(q))"), "\(Int(q.pct.rounded())) % \(t("utilisés", "used")) \(fmtReset(q.resetsAt, Date()))")
             }
         }
         quotaLevels = levels
@@ -1152,6 +1239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var clickThroughItem: NSMenuItem!
     var updateItem: NSMenuItem!
     var loginItem: NSMenuItem!
+    var updating = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         hosting = FirstMouseHostingView(rootView: OverlayView(store: store))
@@ -1177,25 +1265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         statusItem.button?.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Work overlay")
-        let menu = NSMenu()
-        menu.addItem(withTitle: "Afficher / masquer", action: #selector(toggleVisible), keyEquivalent: "")
-        clickThroughItem = menu.addItem(withTitle: "Clics traversants", action: #selector(toggleClickThrough), keyEquivalent: "")
-        clickThroughItem.state = panel.ignoresMouseEvents ? .on : .off
-        menu.addItem(withTitle: "Réduire / déplier", action: #selector(toggleCollapsed), keyEquivalent: "")
-        menu.addItem(withTitle: "Rafraîchir les quotas", action: #selector(refreshQuota), keyEquivalent: "")
-        updateItem = menu.addItem(withTitle: "Vérifier les mises à jour", action: #selector(updateFromGitHub), keyEquivalent: "")
-        loginItem = menu.addItem(withTitle: "Lancer au démarrage", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
-        menu.addItem(.separator())
-        for (title, sub) in [("Derniers artifacts", artifactsMenu), ("Lancer un skill", skillsMenu), ("Routines", routinesMenu)] {
-            sub.delegate = self
-            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
-        }
-        menu.addItem(withTitle: "Worktrees…", action: #selector(manageWorktrees), keyEquivalent: "")
-        menu.addItem(withTitle: "Nettoyer les worktrees…", action: #selector(cleanWorktrees), keyEquivalent: "")
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "Quitter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        statusItem.menu = menu
+        buildMenu()
 
         store.stopSession = { [weak self] in self?.confirmStop($0) }
         store.toggleCaffeinate = { [weak self] in self?.toggleCaffeinate() }
@@ -1206,6 +1276,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.tick() }
     }
 
+    func buildMenu() {
+        let menu = NSMenu()
+        menu.addItem(withTitle: t("Afficher / masquer", "Show / hide"), action: #selector(toggleVisible), keyEquivalent: "")
+        clickThroughItem = menu.addItem(withTitle: t("Clics traversants", "Click-through"), action: #selector(toggleClickThrough), keyEquivalent: "")
+        clickThroughItem.state = panel.ignoresMouseEvents ? .on : .off
+        menu.addItem(withTitle: t("Réduire / déplier", "Collapse / expand"), action: #selector(toggleCollapsed), keyEquivalent: "")
+        menu.addItem(withTitle: t("Rafraîchir les quotas", "Refresh quotas"), action: #selector(refreshQuota), keyEquivalent: "")
+        updateItem = menu.addItem(withTitle: "", action: nil, keyEquivalent: "")
+        refreshUpdateItem()
+        loginItem = menu.addItem(withTitle: t("Lancer au démarrage", "Launch at login"), action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        let languages = NSMenu()
+        let chosen = UserDefaults.standard.string(forKey: "language") ?? ""
+        for (title, code) in [(t("Automatique (système)", "Automatic (system)"), ""), ("Français", "fr"), ("English", "en")] {
+            let item = languages.addItem(withTitle: title, action: #selector(pickLanguage(_:)), keyEquivalent: "")
+            item.representedObject = code
+            item.state = chosen == code ? .on : .off
+        }
+        menu.addItem(withTitle: t("Langue", "Language"), action: nil, keyEquivalent: "").submenu = languages
+        menu.addItem(.separator())
+        for (title, sub) in [(t("Derniers artifacts", "Latest artifacts"), artifactsMenu), (t("Lancer un skill", "Run a skill"), skillsMenu), ("Routines", routinesMenu)] {
+            sub.delegate = self
+            sub.supermenu?.items.first(where: { $0.submenu === sub })?.submenu = nil
+            menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
+        }
+        menu.addItem(withTitle: "Worktrees…", action: #selector(manageWorktrees), keyEquivalent: "")
+        menu.addItem(withTitle: t("Nettoyer les worktrees…", "Clean up worktrees…"), action: #selector(cleanWorktrees), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: t("Quitter", "Quit"), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        statusItem.menu = menu
+    }
+
+    func refreshUpdateItem() {
+        updateItem.title = updating ? t("Mise à jour…", "Updating…") : t("Vérifier les mises à jour", "Check for updates")
+        updateItem.action = updating ? nil : #selector(updateFromGitHub)
+    }
+
+    @objc func pickLanguage(_ sender: NSMenuItem) {
+        let code = sender.representedObject as? String ?? ""
+        if code.isEmpty {
+            UserDefaults.standard.removeObject(forKey: "language")
+        } else {
+            UserDefaults.standard.set(code, forKey: "language")
+        }
+        english = usesEnglish()
+        store.language = english
+        buildMenu()
+        updateStatusTitle(store.quotas)
+        tick()
+    }
+
     func showMenu() {
         statusItem.menu?.popUp(positioning: nil, at: NSEvent.mouseLocation, in: nil)
     }
@@ -1214,13 +1335,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.removeAllItems()
         if menu === routinesMenu {
             for (i, r) in loadRoutines().enumerated() {
-                let when = r.at.isEmpty ? "à la demande" : r.at + (r.days.isEmpty ? "" : " " + r.days.joined(separator: ","))
+                let when = r.at.isEmpty ? t("à la demande", "on demand") : r.at + (r.days.isEmpty ? "" : " " + r.days.joined(separator: ","))
                 let item = menu.addItem(withTitle: "\(r.name)  ·  \(when)", action: #selector(runRoutine(_:)), keyEquivalent: "")
                 item.tag = i
             }
-            if menu.items.isEmpty { menu.addItem(withTitle: "Aucune routine", action: nil, keyEquivalent: "") }
+            if menu.items.isEmpty { menu.addItem(withTitle: t("Aucune routine", "No routine"), action: nil, keyEquivalent: "") }
             menu.addItem(.separator())
-            menu.addItem(withTitle: "Modifier les routines…", action: #selector(editRoutines), keyEquivalent: "")
+            menu.addItem(withTitle: t("Modifier les routines…", "Edit routines…"), action: #selector(editRoutines), keyEquivalent: "")
             return
         }
         if menu === artifactsMenu {
@@ -1229,7 +1350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let item = menu.addItem(withTitle: "\(shorten(a.title, 60))  ·  \(fmtAge(a.date, now))", action: #selector(openArtifact(_:)), keyEquivalent: "")
                 item.representedObject = a.url
             }
-            if artifacts.isEmpty { menu.addItem(withTitle: "Aucun artifact sur 30 jours", action: nil, keyEquivalent: "") }
+            if artifacts.isEmpty { menu.addItem(withTitle: t("Aucun artifact sur 30 jours", "No artifact in the last 30 days"), action: nil, keyEquivalent: "") }
         } else {
             for group in listSkills() {
                 let sub = NSMenu()
@@ -1253,20 +1374,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             repos.insert(repos.remove(at: i), at: 0)
         }
         let popup = NSPopUpButton()
-        popup.addItems(withTitles: repos + ["Autre dossier…"])
+        popup.addItems(withTitles: repos + [t("Autre dossier…", "Other folder…")])
         let args = NSTextField()
-        args.placeholderString = "Arguments (optionnel)"
+        args.placeholderString = t("Arguments (optionnel)", "Arguments (optional)")
         let branch = NSTextField()
-        branch.placeholderString = "Branche (vide = branche courante)"
-        let push = NSButton(checkboxWithTitle: "Pousser la branche quand Claude se termine", target: nil, action: nil)
+        branch.placeholderString = t("Branche (vide = branche courante)", "Branch (empty = current branch)")
+        let push = NSButton(checkboxWithTitle: t("Pousser la branche quand Claude se termine", "Push the branch when Claude finishes"), target: nil, action: nil)
         let issues = linearIssues ?? []
         let linear = NSPopUpButton()
-        linear.addItem(withTitle: linearIssues == nil ? "Linear indisponible (clé « \(linearService) » du trousseau)" : "Aucune tâche Linear")
+        linear.addItem(withTitle: linearIssues == nil ? t("Linear indisponible (clé « \(linearService) » du trousseau)", "Linear unavailable (keychain key “\(linearService)”)") : t("Aucune tâche Linear", "No Linear issue"))
         linear.addItems(withTitles: issues.map { "\($0.id) — \(shorten($0.title, 50))" })
         linear.target = self
         linear.action = #selector(linearPicked(_:))
         branchField = branch
-        let worktree = NSButton(checkboxWithTitle: "Worktree séparé pour la branche (dossier <repo>-worktrees)", target: nil, action: nil)
+        let worktree = NSButton(checkboxWithTitle: t("Worktree séparé pour la branche (dossier <repo>-worktrees)", "Separate worktree for the branch (<repo>-worktrees folder)"), target: nil, action: nil)
         worktree.state = .on
         let stack = NSStackView(views: [popup, linear, args, branch, worktree, push])
         stack.orientation = .vertical
@@ -1276,10 +1397,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let alert = NSAlert()
         alert.messageText = "/\(skill)"
-        alert.informativeText = "Ouvre Claude Code dans le Terminal, dans le dossier choisi."
+        alert.informativeText = t("Ouvre Claude Code dans le Terminal, dans le dossier choisi.", "Opens Claude Code in the Terminal, in the chosen folder.")
         alert.accessoryView = stack
-        alert.addButton(withTitle: "Lancer")
-        alert.addButton(withTitle: "Annuler")
+        alert.addButton(withTitle: t("Lancer", "Run"))
+        alert.addButton(withTitle: t("Annuler", "Cancel"))
         alert.window.initialFirstResponder = args
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
@@ -1295,7 +1416,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let b = branch.stringValue.trimmingCharacters(in: .whitespaces)
         guard b.isEmpty || validBranch(b) else {
             let err = NSAlert()
-            err.messageText = "Nom de branche invalide : \(b)"
+            err.messageText = t("Nom de branche invalide : \(b)", "Invalid branch name: \(b)")
             err.runModal()
             return
         }
@@ -1338,7 +1459,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             runInTerminal(claudeScript(cwd: r.cwd, prompt: r.prompt, model: r.model, effort: r.effort, permissionMode: r.permissionMode))
             return
         }
-        notify("Routine : \(r.name)", "Claude prépare les choix…")
+        notify(t("Routine : \(r.name)", "Routine: \(r.name)"), t("Claude prépare les choix…", "Claude is preparing the choices…"))
         DispatchQueue.global().async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/zsh")
@@ -1348,11 +1469,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             p.standardError = Pipe()
             p.standardInput = FileHandle.nullDevice
             let result: (choices: [Choice]?, error: String) = (try? p.run()) != nil
-                ? parseChoices(pipe.fileHandleForReading.readDataToEndOfFile()) : (nil, "claude introuvable")
+                ? parseChoices(pipe.fileHandleForReading.readDataToEndOfFile()) : (nil, t("claude introuvable", "claude not found"))
             p.waitUntilExit()
             DispatchQueue.main.async {
                 guard let choices = result.choices else {
-                    notify("Routine : \(r.name) a échoué", result.error)
+                    notify(t("Routine : \(r.name) a échoué", "Routine: \(r.name) failed"), result.error)
                     return
                 }
                 self.showChoices(r.name, choices, permissionMode: r.permissionMode)
@@ -1373,12 +1494,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let text = shorten(c.label, 80) + (c.detail.isEmpty ? "" : "   (\(shorten(c.detail, 60)))")
                 let box = NSButton(checkboxWithTitle: text, target: nil, action: nil)
                 box.isEnabled = !c.launch.isEmpty
-                box.toolTip = c.launch.isEmpty ? "Rien à lancer" : c.launch.map { "\($0.cwd) : \($0.prompt)" }.joined(separator: "\n")
+                box.toolTip = c.launch.isEmpty ? t("Rien à lancer", "Nothing to run") : c.launch.map { "\($0.cwd) : \($0.prompt)" }.joined(separator: "\n")
                 if box.isEnabled { boxes.append((box, c)) }
                 views.append(box)
             }
         }
-        if views.isEmpty { views.append(NSTextField(labelWithString: "Rien à proposer.")) }
+        if views.isEmpty { views.append(NSTextField(labelWithString: t("Rien à proposer.", "Nothing to suggest."))) }
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -1387,10 +1508,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let alert = NSAlert()
         alert.messageText = title
-        alert.informativeText = "Cochez ce que Claude doit lancer : chaque choix s'ouvre dans le Terminal (survolez-le pour voir la commande)."
+        alert.informativeText = t("Cochez ce que Claude doit lancer : chaque choix s'ouvre dans le Terminal (survolez-le pour voir la commande).", "Check what Claude should run: each choice opens in the Terminal (hover it to see the command).")
         alert.accessoryView = stack
-        alert.addButton(withTitle: boxes.isEmpty ? "Fermer" : "Lancer la sélection")
-        if !boxes.isEmpty { alert.addButton(withTitle: "Fermer") }
+        alert.addButton(withTitle: boxes.isEmpty ? t("Fermer", "Close") : t("Lancer la sélection", "Run the selection"))
+        if !boxes.isEmpty { alert.addButton(withTitle: t("Fermer", "Close")) }
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         runInTerminals(boxes.filter { $0.0.state == .on }.flatMap { $0.1.launch }.map {
@@ -1435,7 +1556,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             box.toolTip = w.dir
             boxes.append((box, w))
         }
-        let views: [NSView] = boxes.isEmpty ? [NSTextField(labelWithString: "Aucun worktree dans vos dépôts récents.")] : boxes.map(\.0)
+        let views: [NSView] = boxes.isEmpty ? [NSTextField(labelWithString: t("Aucun worktree dans vos dépôts récents.", "No worktree in your recent repositories."))] : boxes.map(\.0)
         let stack = NSStackView(views: views)
         stack.orientation = .vertical
         stack.alignment = .leading
@@ -1444,10 +1565,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let alert = NSAlert()
         alert.messageText = "Worktrees"
-        alert.informativeText = "Cochez ceux à supprimer (survolez-en un pour voir son dossier). Les branches sont gardées."
+        alert.informativeText = t("Cochez ceux à supprimer (survolez-en un pour voir son dossier). Les branches sont gardées.", "Check the ones to remove (hover one to see its folder). Branches are kept.")
         alert.accessoryView = stack
-        alert.addButton(withTitle: boxes.isEmpty ? "Fermer" : "Supprimer la sélection")
-        if !boxes.isEmpty { alert.addButton(withTitle: "Fermer") }
+        alert.addButton(withTitle: boxes.isEmpty ? t("Fermer", "Close") : t("Supprimer la sélection", "Remove the selection"))
+        if !boxes.isEmpty { alert.addButton(withTitle: t("Fermer", "Close")) }
         NSApp.activate(ignoringOtherApps: true)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let chosen = boxes.filter { $0.0.state == .on }.map(\.1)
@@ -1455,11 +1576,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !dirty.isEmpty {
             let confirm = NSAlert()
             confirm.alertStyle = .warning
-            confirm.messageText = "Supprimer des changements non commités ?"
+            confirm.messageText = t("Supprimer des changements non commités ?", "Remove uncommitted changes?")
             confirm.informativeText = dirty.map { "• \($0.branch) — \($0.dir)" }.joined(separator: "\n")
-                + "\n\nLeurs changements non commités seront perdus."
-            confirm.addButton(withTitle: "Supprimer quand même")
-            confirm.addButton(withTitle: "Annuler")
+                + "\n\n" + t("Leurs changements non commités seront perdus.", "Their uncommitted changes will be lost.")
+            confirm.addButton(withTitle: t("Supprimer quand même", "Remove anyway"))
+            confirm.addButton(withTitle: t("Annuler", "Cancel"))
             guard confirm.runModal() == .alertFirstButtonReturn else { return }
         }
         DispatchQueue.global().async {
@@ -1472,10 +1593,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             DispatchQueue.main.async {
                 if failed.isEmpty {
-                    if !chosen.isEmpty { notify("Worktrees", "\(chosen.count) supprimé(s)") }
+                    if !chosen.isEmpty { notify("Worktrees", "\(chosen.count) \(t("supprimé(s)", "removed"))") }
                 } else {
                     let a = NSAlert()
-                    a.messageText = "Certains worktrees n'ont pas été supprimés"
+                    a.messageText = t("Certains worktrees n'ont pas été supprimés", "Some worktrees were not removed")
                     a.informativeText = failed.joined(separator: "\n")
                     a.runModal()
                 }
@@ -1505,7 +1626,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if service.status == .enabled { try service.unregister() } else { try service.register() }
         } catch {
             let alert = NSAlert()
-            alert.messageText = "Impossible de changer le lancement au démarrage"
+            alert.messageText = t("Impossible de changer le lancement au démarrage", "Could not change launch at login")
             alert.informativeText = error.localizedDescription
             alert.runModal()
         }
@@ -1521,15 +1642,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func confirmStop(_ s: SessionRow) {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "Arrêter la session \(s.project) ?"
-        alert.informativeText = [s.title, "Le processus Claude Code (pid \(s.pid)) et ses agents seront arrêtés."]
+        alert.messageText = t("Arrêter la session \(s.project) ?", "Stop the \(s.project) session?")
+        alert.informativeText = [s.title, t("Le processus Claude Code (pid \(s.pid)) et ses agents seront arrêtés.", "The Claude Code process (pid \(s.pid)) and its agents will be stopped.")]
             .filter { !$0.isEmpty }.joined(separator: "\n")
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "Arrêter")
-        alert.addButton(withTitle: "Annuler")
+        alert.addButton(withTitle: t("Arrêter", "Stop"))
+        alert.addButton(withTitle: t("Annuler", "Cancel"))
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         if kill(s.pid, SIGTERM) != 0 {
-            showAlert("Impossible d'arrêter la session", String(cString: strerror(errno)))
+            showAlert(t("Impossible d'arrêter la session", "Could not stop the session"), String(cString: strerror(errno)))
         }
         tick()
     }
@@ -1541,23 +1662,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func runUpdate(silent: Bool) {
         let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
         if silent && current == "dev" { return }
-        updateItem.title = "Mise à jour…"
-        updateItem.action = nil
+        updating = true
+        refreshUpdateItem()
         let finish = {
-            self.updateItem.title = "Vérifier les mises à jour"
-            self.updateItem.action = #selector(self.updateFromGitHub)
+            self.updating = false
+            self.refreshUpdateItem()
         }
         DispatchQueue.global().async {
             let latest = latestRelease()
             DispatchQueue.main.async {
                 guard let release = latest.release else {
                     finish()
-                    if !silent { self.showAlert("Échec de la mise à jour", latest.error) }
+                    if !silent { self.showAlert(t("Échec de la mise à jour", "Update failed"), latest.error) }
                     return
                 }
                 guard isNewer(release.version, than: current) else {
                     finish()
-                    if !silent { self.showAlert("Déjà à jour", "Version \(current).") }
+                    if !silent { self.showAlert(t("Déjà à jour", "Already up to date"), "Version \(current).") }
                     return
                 }
                 guard self.confirmUpdate(release, current: current) else {
@@ -1570,7 +1691,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     DispatchQueue.main.async {
                         finish()
                         if let error {
-                            self.showAlert("Échec de la mise à jour", error)
+                            self.showAlert(t("Échec de la mise à jour", "Update failed"), error)
                             return
                         }
                         let relaunch = Process()
@@ -1587,10 +1708,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func confirmUpdate(_ release: Release, current: String) -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "Version \(release.version) disponible"
-        alert.informativeText = "Version actuelle : \(current)\n\n\(String(release.notes.prefix(1500)))\n\nL'app sera téléchargée, vérifiée puis relancée."
-        alert.addButton(withTitle: "Mettre à jour")
-        alert.addButton(withTitle: "Plus tard")
+        alert.messageText = t("Version \(release.version) disponible", "Version \(release.version) available")
+        alert.informativeText = t("Version actuelle : \(current)", "Current version: \(current)") + "\n\n\(String(release.notes.prefix(1500)))\n\n"
+            + t("L'app sera téléchargée, vérifiée puis relancée.", "The app will be downloaded, verified, then relaunched.")
+        alert.addButton(withTitle: t("Mettre à jour", "Update"))
+        alert.addButton(withTitle: t("Plus tard", "Later"))
         return alert.runModal() == .alertFirstButtonReturn
     }
 
@@ -1658,7 +1780,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         button.attributedTitle = title
         button.imagePosition = title.length > 0 ? .imageLeading : .imageOnly
-        button.toolTip = rows.map { "\($0.label) : \(Int($0.pct.rounded())) % \(fmtReset($0.resetsAt, Date()))" }.joined(separator: "\n")
+        button.toolTip = rows.map { "\(quotaLabel($0))\(t(" :", ":")) \(Int($0.pct.rounded())) % \(fmtReset($0.resetsAt, Date()))" }.joined(separator: "\n")
     }
 
     func relayout() {
@@ -1729,6 +1851,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 
 if CommandLine.arguments.contains("--dump") {
+    english = false
     let ledger = Ledger()
     ledger.scan()
     let now = Date()
@@ -1736,6 +1859,7 @@ if CommandLine.arguments.contains("--dump") {
           "today:", fmtTokens(ledger.total(since: Calendar.current.startOfDay(for: now))))
     for s in SessionScanner().scan(ledger: ledger, now: now) {
         print("[\(s.status)] \(ownerApp(s.pid)?.localizedName ?? "?") · \(s.project) — \(s.title) — \(s.activity) (\(fmtAge(s.updated, now)), \(fmtTokens(s.tokens5h)))")
+        if let g = s.git { print("   git: \(g.branch) · \(fmtFiles(g.files)) +\(g.added) −\(g.removed)") }
         for a in s.agents { print("   ↳ \(a.label) [\(a.kind)] \(a.activity)") }
     }
     for a in ArtifactScanner().scan() { print("artifact: \(a.title) (\(fmtAge(a.date, now))) \(a.url)") }
@@ -1748,6 +1872,11 @@ if CommandLine.arguments.contains("--dump") {
         sem.signal()
     }
     sem.wait()
+    precondition(parseGitInfo(status: "# branch.oid abc1234def\n# branch.head feat/x\n1 .M N... 100644 100644 100644 a b f.txt\n2 R. N... 100644 100644 100644 a b R100 n\to\n? new.txt\n", shortstat: " 2 files changed, 12 insertions(+), 3 deletions(-)\n")
+        == GitInfo(branch: "feat/x", files: 3, added: 12, removed: 3))
+    precondition(parseGitInfo(status: "# branch.oid abc1234def\n# branch.head (detached)\n", shortstat: " 1 file changed, 1 insertion(+)\n")
+        == GitInfo(branch: "abc1234", files: 0, added: 1, removed: 0))
+    precondition(parseGitInfo(status: "fatal: not a git repository", shortstat: "") == nil && fmtFiles(1) == "1 fichier" && fmtFiles(4) == "4 fichiers")
     precondition(quotaLevel(79.9) == 0 && quotaLevel(80) == 80 && quotaLevel(96) == 95)
     if CommandLine.arguments.contains("--notify") { notify("Quota Claude : test \"x\"", "80 % utilisés"); sleep(1) }
     for r in loadRoutines() { print("routine: \(r.name) at \(r.at.isEmpty ? "-" : r.at) \(r.days) in \(r.cwd): \(shorten(r.prompt, 60))") }

@@ -3,14 +3,18 @@
 # Work overlay
 
 > This is a personal project, built for my own use and shared as is. It is not meant as a public
-> product: there is no support, things may break or change without notice, and the interface is in
-> French. It is not affiliated with Anthropic.
+> product: there is no support, things may break or change without notice. It is not affiliated with
+> Anthropic.
+
+The interface is in French or English. It follows the system language (French on a French system,
+English otherwise); pick another one in the menu, under **Langue** / **Language**. This page quotes the French labels.
 
 A small always-on-top panel that shows what Claude Code is doing right now:
 
 - your plan quotas (5-hour session, week, per model) with time until reset;
 - tokens used in the last 5 hours and today;
-- every open Claude Code session: project, status, title and last action;
+- every open Claude Code session: project, status, title and last action, plus the git branch of
+  its folder with the number of uncommitted files and the lines added and removed;
 - the subagents each session is running, and what they are doing.
 
 ## Install
