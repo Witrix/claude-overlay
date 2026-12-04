@@ -1,0 +1,654 @@
+import Cocoa
+import SwiftUI
+import Darwin
+
+let claudeDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
+let projectsDir = claudeDir.appendingPathComponent("projects")
+let sessionsDir = claudeDir.appendingPathComponent("sessions")
+
+struct AgentRow: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let kind: String
+    let activity: String
+    let running: Bool
+    let updated: Date
+}
+
+struct SessionRow: Identifiable, Equatable {
+    let id: String
+    let name: String
+    let project: String
+    let status: String
+    let title: String
+    let activity: String
+    let updated: Date
+    let tokens5h: Int
+    let agents: [AgentRow]
+}
+
+struct QuotaRow: Identifiable, Equatable {
+    let id: String
+    let label: String
+    let pct: Double
+    let resetsAt: Date?
+}
+
+final class Store: ObservableObject {
+    @Published var sessions: [SessionRow] = []
+    @Published var quotas: [QuotaRow] = []
+    @Published var quotaError: String?
+    @Published var tokens5h = 0
+    @Published var tokensToday = 0
+    @Published var collapsed = UserDefaults.standard.bool(forKey: "collapsed") {
+        didSet { UserDefaults.standard.set(collapsed, forKey: "collapsed") }
+    }
+    @Published var now = Date()
+}
+
+let isoFrac: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    return f
+}()
+let isoPlain = ISO8601DateFormatter()
+
+func parseDate(_ s: Any?) -> Date? {
+    guard let s = s as? String else { return nil }
+    return isoFrac.date(from: s) ?? isoPlain.date(from: s)
+}
+
+func num(_ v: Any?) -> Int { (v as? NSNumber)?.intValue ?? 0 }
+
+func mtime(_ url: URL) -> Date {
+    (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+}
+
+func readTail(_ url: URL, bytes: UInt64) -> [[String: Any]] {
+    guard let h = try? FileHandle(forReadingFrom: url) else { return [] }
+    defer { try? h.close() }
+    let size = (try? h.seekToEnd()) ?? 0
+    let start = size > bytes ? size - bytes : 0
+    try? h.seek(toOffset: start)
+    guard let data = try? h.readToEnd() else { return [] }
+    var lines = data.split(separator: 0x0A)
+    if start > 0, !lines.isEmpty { lines.removeFirst() }
+    return lines.compactMap { try? JSONSerialization.jsonObject(with: Data($0)) as? [String: Any] }
+}
+
+func shorten(_ s: String, _ n: Int = 90) -> String {
+    let line = s.split(whereSeparator: \.isNewline).first.map(String.init) ?? s
+    let t = line.trimmingCharacters(in: .whitespaces)
+    return t.count > n ? String(t.prefix(n)) + "…" : t
+}
+
+func describeTool(_ name: String, _ input: [String: Any]) -> String {
+    let file = (input["file_path"] as? String).map { ($0 as NSString).lastPathComponent }
+    switch name {
+    case "Bash":
+        return "⌘ " + shorten((input["description"] as? String) ?? (input["command"] as? String) ?? "Bash")
+    case "Read": return "📖 " + (file ?? "Read")
+    case "Edit", "MultiEdit": return "✏️ " + (file ?? name)
+    case "Write": return "📝 " + (file ?? name)
+    case "Grep", "Glob": return "🔍 " + shorten((input["pattern"] as? String) ?? name)
+    case "Agent", "Task": return "🤖 " + shorten((input["description"] as? String) ?? "agent")
+    case "WebSearch": return "🌐 " + shorten((input["query"] as? String) ?? name)
+    case "WebFetch": return "🌐 " + shorten((input["url"] as? String) ?? name)
+    case "TodoWrite": return "☑️ todo list"
+    case "Skill": return "📚 skill " + ((input["skill"] as? String) ?? "")
+    default:
+        if name.hasPrefix("mcp__") {
+            let parts = name.split(separator: "_", omittingEmptySubsequences: true)
+            return "🔌 " + parts.suffix(2).joined(separator: "_")
+        }
+        return "🛠 " + name
+    }
+}
+
+func lastActivity(_ entries: [[String: Any]]) -> (String, Date?) {
+    for o in entries.reversed() {
+        guard (o["type"] as? String) == "assistant",
+              let msg = o["message"] as? [String: Any],
+              let content = msg["content"] as? [[String: Any]],
+              let block = content.last else { continue }
+        let date = parseDate(o["timestamp"])
+        switch block["type"] as? String {
+        case "tool_use":
+            return (describeTool(block["name"] as? String ?? "?", block["input"] as? [String: Any] ?? [:]), date)
+        case "text":
+            return ("💬 " + shorten(block["text"] as? String ?? ""), date)
+        case "thinking", "redacted_thinking":
+            return ("💭 réfléchit…", date)
+        default:
+            continue
+        }
+    }
+    return ("", nil)
+}
+
+final class Ledger {
+    private var offsets: [String: UInt64] = [:]
+    private var seen = Set<String>()
+    private(set) var events: [(date: Date, tokens: Int, session: String)] = []
+    private let usageMarker = Data("\"usage\"".utf8)
+
+    func scan() {
+        let cutoff = min(Calendar.current.startOfDay(for: Date()), Date().addingTimeInterval(-5 * 3600))
+        guard let en = FileManager.default.enumerator(at: projectsDir, includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey]) else { return }
+        for case let url as URL in en where url.pathExtension == "jsonl" {
+            let vals = try? url.resourceValues(forKeys: [.contentModificationDateKey, .fileSizeKey])
+            guard let m = vals?.contentModificationDate, m >= cutoff else { continue }
+            let size = UInt64(vals?.fileSize ?? 0)
+            var off = offsets[url.path] ?? 0
+            if size < off { off = 0 }
+            if size == off { continue }
+            guard let h = try? FileHandle(forReadingFrom: url) else { continue }
+            try? h.seek(toOffset: off)
+            let data = (try? h.readToEnd()) ?? Data()
+            try? h.close()
+            guard let lastNL = data.lastIndex(of: 0x0A) else { continue }
+            let chunk = data[data.startIndex...lastNL]
+            offsets[url.path] = off + UInt64(chunk.count)
+            for line in chunk.split(separator: 0x0A) where line.range(of: usageMarker) != nil {
+                guard let o = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                      (o["type"] as? String) == "assistant",
+                      let msg = o["message"] as? [String: Any],
+                      let usage = msg["usage"] as? [String: Any],
+                      let date = parseDate(o["timestamp"]), date >= cutoff else { continue }
+                let key = "\(msg["id"] as? String ?? "")|\(o["requestId"] as? String ?? "")"
+                if seen.contains(key) { continue }
+                seen.insert(key)
+                let tokens = num(usage["input_tokens"]) + num(usage["cache_creation_input_tokens"]) + num(usage["output_tokens"])
+                events.append((date, tokens, o["sessionId"] as? String ?? ""))
+            }
+        }
+        events.removeAll { $0.date < cutoff }
+    }
+
+    func total(since: Date, session: String? = nil) -> Int {
+        events.reduce(0) { acc, e in
+            e.date >= since && (session == nil || e.session == session) ? acc + e.tokens : acc
+        }
+    }
+}
+
+final class SessionScanner {
+    private var transcriptCache: [String: URL] = [:]
+    private var titleCache: [String: String] = [:]
+
+    private func transcript(for sid: String) -> URL? {
+        if let u = transcriptCache[sid], FileManager.default.fileExists(atPath: u.path) { return u }
+        let dirs = (try? FileManager.default.contentsOfDirectory(at: projectsDir, includingPropertiesForKeys: nil)) ?? []
+        for d in dirs {
+            let u = d.appendingPathComponent("\(sid).jsonl")
+            if FileManager.default.fileExists(atPath: u.path) {
+                transcriptCache[sid] = u
+                return u
+            }
+        }
+        return nil
+    }
+
+    private func title(sid: String, url: URL, tail: [[String: Any]]) -> String {
+        if let t = tail.reversed().first(where: { ($0["type"] as? String) == "ai-title" })?["aiTitle"] as? String {
+            titleCache[sid] = t
+            return t
+        }
+        if let t = titleCache[sid] { return t }
+        let all = readTail(url, bytes: 8_000_000)
+        let t = all.reversed().first(where: { ($0["type"] as? String) == "ai-title" })?["aiTitle"] as? String ?? ""
+        titleCache[sid] = t
+        return t
+    }
+
+    private func agents(transcript: URL, now: Date) -> [AgentRow] {
+        let dir = transcript.deletingPathExtension().appendingPathComponent("subagents")
+        let files = (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey])) ?? []
+        var rows: [AgentRow] = []
+        for meta in files where meta.lastPathComponent.hasSuffix(".meta.json") {
+            let base = meta.lastPathComponent.replacingOccurrences(of: ".meta.json", with: "")
+            let log = dir.appendingPathComponent(base + ".jsonl")
+            let updated = mtime(log)
+            let age = now.timeIntervalSince(updated)
+            guard age < 600,
+                  let data = try? Data(contentsOf: meta),
+                  let m = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+            let finished = m["finished"] as? Bool
+            let running = finished == false || (finished == nil && age < 60)
+            guard running || age < 20 else { continue }
+            let (act, _) = lastActivity(readTail(log, bytes: 96_000))
+            rows.append(AgentRow(id: base,
+                                 label: m["description"] as? String ?? base,
+                                 kind: m["agentType"] as? String ?? "agent",
+                                 activity: running ? act : "✅ terminé",
+                                 running: running,
+                                 updated: updated))
+        }
+        return rows.sorted { $0.updated > $1.updated }
+    }
+
+    func scan(ledger: Ledger, now: Date) -> [SessionRow] {
+        let files = (try? FileManager.default.contentsOfDirectory(at: sessionsDir, includingPropertiesForKeys: nil)) ?? []
+        var rows: [SessionRow] = []
+        for f in files where f.pathExtension == "json" {
+            guard let data = try? Data(contentsOf: f),
+                  let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let sid = o["sessionId"] as? String else { continue }
+            let pid = num(o["pid"])
+            guard pid > 0, kill(pid_t(pid), 0) == 0 || errno == EPERM else { continue }
+            let cwd = o["cwd"] as? String ?? ""
+            var activity = ""
+            var updated = Date(timeIntervalSince1970: Double(num(o["updatedAt"])) / 1000)
+            var title = ""
+            var agentRows: [AgentRow] = []
+            if let t = transcript(for: sid) {
+                let tail = readTail(t, bytes: 160_000)
+                let (act, date) = lastActivity(tail)
+                activity = act
+                if let date { updated = max(updated, date) }
+                title = self.title(sid: sid, url: t, tail: tail)
+                agentRows = agents(transcript: t, now: now)
+            }
+            rows.append(SessionRow(id: "\(pid)-\(sid)",
+                                   name: o["name"] as? String ?? (cwd as NSString).lastPathComponent,
+                                   project: (cwd as NSString).lastPathComponent,
+                                   status: o["status"] as? String ?? "?",
+                                   title: title,
+                                   activity: activity,
+                                   updated: updated,
+                                   tokens5h: ledger.total(since: now.addingTimeInterval(-5 * 3600), session: sid),
+                                   agents: agentRows))
+        }
+        return rows.sorted {
+            if ($0.status == "busy") != ($1.status == "busy") { return $0.status == "busy" }
+            return $0.updated > $1.updated
+        }
+    }
+}
+
+final class QuotaFetcher {
+    private var token: String?
+
+    private func readToken() -> String? {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/security")
+        p.arguments = ["find-generic-password", "-s", "Claude Code-credentials", "-w"]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = Pipe()
+        guard (try? p.run()) != nil else { return nil }
+        let data = pipe.fileHandleForReading.readDataToEndOfFile()
+        p.waitUntilExit()
+        guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let oauth = o["claudeAiOauth"] as? [String: Any] else { return nil }
+        return oauth["accessToken"] as? String
+    }
+
+    func fetch(retry: Bool = true, done: @escaping ([QuotaRow]?, String?) -> Void) {
+        if token == nil { token = readToken() }
+        guard let token else {
+            done(nil, "Token Claude introuvable dans le trousseau")
+            return
+        }
+        var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
+        req.setValue("claude-overlay", forHTTPHeaderField: "User-Agent")
+        req.timeoutInterval = 15
+        URLSession.shared.dataTask(with: req) { data, resp, err in
+            let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if code == 401 && retry {
+                self.token = nil
+                self.fetch(retry: false, done: done)
+                return
+            }
+            guard code == 200, let data,
+                  let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                done(nil, err?.localizedDescription ?? "Quota indisponible (HTTP \(code))")
+                return
+            }
+            let labels = ["five_hour": "Session 5 h", "seven_day": "Semaine", "seven_day_opus": "Semaine Opus",
+                          "seven_day_sonnet": "Semaine Sonnet", "seven_day_oauth_apps": "Semaine apps"]
+            let order = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
+            var rows: [QuotaRow] = []
+            for (k, v) in o {
+                guard let d = v as? [String: Any], let u = d["utilization"] as? NSNumber else { continue }
+                rows.append(QuotaRow(id: k, label: labels[k] ?? k.replacingOccurrences(of: "_", with: " "),
+                                     pct: u.doubleValue, resetsAt: parseDate(d["resets_at"])))
+            }
+            rows.sort { (order.firstIndex(of: $0.id) ?? 99, $0.id) < (order.firstIndex(of: $1.id) ?? 99, $1.id) }
+            done(rows, nil)
+        }.resume()
+    }
+}
+
+func fmtTokens(_ n: Int) -> String {
+    if n >= 1_000_000 { return String(format: "%.1fM", Double(n) / 1_000_000) }
+    if n >= 1_000 { return String(format: "%.0fk", Double(n) / 1_000) }
+    return "\(n)"
+}
+
+func fmtAge(_ d: Date, _ now: Date) -> String {
+    let s = Int(max(0, now.timeIntervalSince(d)))
+    if s < 60 { return "\(s)s" }
+    if s < 3600 { return "\(s / 60) min" }
+    return "\(s / 3600) h"
+}
+
+func fmtReset(_ d: Date?, _ now: Date) -> String {
+    guard let d else { return "" }
+    let s = Int(max(0, d.timeIntervalSince(now)))
+    let h = s / 3600, m = (s % 3600) / 60
+    if h >= 24 { return "↻ \(h / 24)j \(h % 24)h" }
+    return h > 0 ? "↻ \(h)h\(String(format: "%02d", m))" : "↻ \(m) min"
+}
+
+func quotaColor(_ p: Double) -> Color {
+    p >= 90 ? .red : p >= 70 ? .orange : .green
+}
+
+func statusColor(_ s: String) -> Color {
+    switch s {
+    case "busy": return .green
+    case "idle": return .gray
+    default: return .orange
+    }
+}
+
+func statusLabel(_ s: String) -> String {
+    switch s {
+    case "busy": return "travaille"
+    case "idle": return "en attente"
+    default: return s
+    }
+}
+
+final class DraggableEffectView: NSVisualEffectView {
+    override var mouseDownCanMoveWindow: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
+    }
+}
+
+struct VisualEffect: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSVisualEffectView {
+        let v = DraggableEffectView()
+        v.material = .hudWindow
+        v.blendingMode = .behindWindow
+        v.state = .active
+        return v
+    }
+    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+}
+
+struct PulseDot: View {
+    let color: Color
+    let pulsing: Bool
+    @State private var on = false
+    var body: some View {
+        Circle()
+            .fill(color)
+            .frame(width: 8, height: 8)
+            .opacity(pulsing && on ? 0.35 : 1)
+            .animation(pulsing ? .easeInOut(duration: 0.8).repeatForever(autoreverses: true) : .default, value: on)
+            .onAppear { on = true }
+    }
+}
+
+struct QuotaBar: View {
+    let q: QuotaRow
+    let now: Date
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text(q.label).font(.system(size: 11, weight: .medium))
+                Spacer()
+                Text("\(Int(q.pct.rounded())) %").font(.system(size: 11, weight: .semibold)).monospacedDigit()
+                Text(fmtReset(q.resetsAt, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+            }
+            GeometryReader { g in
+                ZStack(alignment: .leading) {
+                    Capsule().fill(Color.white.opacity(0.12))
+                    Capsule().fill(quotaColor(q.pct)).frame(width: g.size.width * min(1, max(0, q.pct / 100)))
+                }
+            }
+            .frame(height: 5)
+        }
+    }
+}
+
+struct SessionView: View {
+    let s: SessionRow
+    let now: Date
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 6) {
+                PulseDot(color: statusColor(s.status), pulsing: s.status == "busy")
+                Text(s.project).font(.system(size: 12, weight: .semibold))
+                Text(statusLabel(s.status)).font(.system(size: 10)).foregroundStyle(statusColor(s.status))
+                Spacer()
+                Text(fmtTokens(s.tokens5h)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+                Text(fmtAge(s.updated, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+            }
+            if !s.title.isEmpty {
+                Text(s.title).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            if !s.activity.isEmpty {
+                Text(s.activity).font(.system(size: 11)).lineLimit(2)
+            }
+            ForEach(s.agents) { a in
+                HStack(alignment: .top, spacing: 6) {
+                    Text("↳").font(.system(size: 11)).foregroundStyle(.secondary)
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 5) {
+                            PulseDot(color: a.running ? .blue : .gray, pulsing: a.running)
+                            Text(a.label).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                            Spacer()
+                            Text(a.kind).font(.system(size: 9)).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                        if !a.activity.isEmpty {
+                            Text(a.activity).font(.system(size: 10)).foregroundStyle(.secondary).lineLimit(1)
+                        }
+                    }
+                }
+                .padding(.leading, 6)
+            }
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06)))
+    }
+}
+
+struct OverlayView: View {
+    @ObservedObject var store: Store
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                PulseDot(color: store.sessions.contains { $0.status == "busy" } ? .green : .gray,
+                         pulsing: store.sessions.contains { $0.status == "busy" })
+                Text("Claude").font(.system(size: 13, weight: .bold))
+                if store.collapsed, let q = store.quotas.first {
+                    Text("\(Int(q.pct.rounded())) %").font(.system(size: 11, weight: .semibold)).foregroundStyle(quotaColor(q.pct))
+                    Text("· \(store.sessions.filter { $0.status == "busy" }.count) actives").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("5h \(fmtTokens(store.tokens5h)) · jour \(fmtTokens(store.tokensToday))")
+                    .font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+                Button { store.collapsed.toggle() } label: {
+                    Image(systemName: store.collapsed ? "chevron.down" : "chevron.up").font(.system(size: 10, weight: .bold))
+                }
+                .buttonStyle(.plain)
+            }
+            if !store.collapsed {
+                if let err = store.quotaError, store.quotas.isEmpty {
+                    Text(err).font(.system(size: 10)).foregroundStyle(.orange)
+                }
+                ForEach(store.quotas) { QuotaBar(q: $0, now: store.now) }
+                if store.sessions.isEmpty {
+                    Text("Aucune session Claude ouverte").font(.system(size: 11)).foregroundStyle(.secondary)
+                }
+                ForEach(store.sessions) { SessionView(s: $0, now: store.now) }
+            }
+        }
+        .padding(12)
+        .frame(width: 360, alignment: .leading)
+        .background(VisualEffect())
+        .clipShape(RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.white.opacity(0.12)))
+    }
+}
+
+final class FirstMouseHostingView<C: View>: NSHostingView<C> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    let store = Store()
+    var panel: NSPanel!
+    var hosting: FirstMouseHostingView<OverlayView>!
+    var statusItem: NSStatusItem!
+    let queue = DispatchQueue(label: "claude-overlay.scan")
+    let ledger = Ledger()
+    let scanner = SessionScanner()
+    let quotas = QuotaFetcher()
+    var lastQuota = Date.distantPast
+    var clickThroughItem: NSMenuItem!
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        hosting = FirstMouseHostingView(rootView: OverlayView(store: store))
+        panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 360, height: 200),
+                        styleMask: [.borderless, .nonactivatingPanel],
+                        backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.isMovableByWindowBackground = true
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        panel.appearance = NSAppearance(named: .vibrantDark)
+        panel.contentView = hosting
+        panel.ignoresMouseEvents = UserDefaults.standard.bool(forKey: "clickThrough")
+        if !panel.setFrameUsingName("ClaudeOverlay"), let screen = NSScreen.main {
+            let v = screen.visibleFrame
+            panel.setFrameTopLeftPoint(NSPoint(x: v.maxX - 380, y: v.maxY - 20))
+        }
+        panel.setFrameAutosaveName("ClaudeOverlay")
+        panel.orderFrontRegardless()
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem.button?.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Claude overlay")
+        let menu = NSMenu()
+        menu.addItem(withTitle: "Afficher / masquer", action: #selector(toggleVisible), keyEquivalent: "")
+        clickThroughItem = menu.addItem(withTitle: "Clics traversants", action: #selector(toggleClickThrough), keyEquivalent: "")
+        clickThroughItem.state = panel.ignoresMouseEvents ? .on : .off
+        menu.addItem(withTitle: "Réduire / déplier", action: #selector(toggleCollapsed), keyEquivalent: "")
+        menu.addItem(withTitle: "Rafraîchir les quotas", action: #selector(refreshQuota), keyEquivalent: "")
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "Quitter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        statusItem.menu = menu
+
+        tick()
+        Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.tick() }
+    }
+
+    @objc func toggleVisible() {
+        if panel.isVisible { panel.orderOut(nil) } else { panel.orderFrontRegardless() }
+    }
+
+    @objc func toggleClickThrough() {
+        panel.ignoresMouseEvents.toggle()
+        UserDefaults.standard.set(panel.ignoresMouseEvents, forKey: "clickThrough")
+        clickThroughItem.state = panel.ignoresMouseEvents ? .on : .off
+    }
+
+    @objc func toggleCollapsed() {
+        store.collapsed.toggle()
+        relayout()
+    }
+
+    @objc func refreshQuota() {
+        lastQuota = .distantPast
+        tick()
+    }
+
+    func updateStatusTitle(_ rows: [QuotaRow]) {
+        guard let button = statusItem.button else { return }
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        let title = NSMutableAttributedString()
+        for (i, q) in rows.filter({ $0.id == "five_hour" || $0.id == "seven_day" }).enumerated() {
+            if i > 0 {
+                title.append(NSAttributedString(string: " · ", attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]))
+            }
+            let color: NSColor = q.pct >= 90 ? .systemRed : q.pct >= 70 ? .systemOrange : .labelColor
+            title.append(NSAttributedString(string: "\(Int(q.pct.rounded()))%", attributes: [.font: font, .foregroundColor: color]))
+        }
+        button.attributedTitle = title
+        button.imagePosition = title.length > 0 ? .imageLeading : .imageOnly
+        button.toolTip = rows.map { "\($0.label) : \(Int($0.pct.rounded())) % \(fmtReset($0.resetsAt, Date()))" }.joined(separator: "\n")
+    }
+
+    func relayout() {
+        DispatchQueue.main.async {
+            let size = self.hosting.fittingSize
+            var f = self.panel.frame
+            guard abs(f.height - size.height) > 0.5 || abs(f.width - size.width) > 0.5 else { return }
+            let top = f.maxY
+            f.size = size
+            f.origin.y = top - size.height
+            self.panel.setFrame(f, display: true)
+        }
+    }
+
+    func tick() {
+        let now = Date()
+        if now.timeIntervalSince(lastQuota) > 60 {
+            lastQuota = now
+            queue.async {
+                self.quotas.fetch { rows, err in
+                    DispatchQueue.main.async {
+                        if let rows {
+                            self.store.quotas = rows
+                            self.updateStatusTitle(rows)
+                        }
+                        self.store.quotaError = err
+                        self.relayout()
+                    }
+                }
+            }
+        }
+        queue.async {
+            self.ledger.scan()
+            let sessions = self.scanner.scan(ledger: self.ledger, now: now)
+            let t5 = self.ledger.total(since: now.addingTimeInterval(-5 * 3600))
+            let today = self.ledger.total(since: Calendar.current.startOfDay(for: now))
+            DispatchQueue.main.async {
+                self.store.now = now
+                if self.store.sessions != sessions { self.store.sessions = sessions }
+                self.store.tokens5h = t5
+                self.store.tokensToday = today
+                self.relayout()
+            }
+        }
+    }
+}
+
+if CommandLine.arguments.contains("--dump") {
+    let ledger = Ledger()
+    ledger.scan()
+    let now = Date()
+    print("tokens 5h:", fmtTokens(ledger.total(since: now.addingTimeInterval(-5 * 3600))),
+          "today:", fmtTokens(ledger.total(since: Calendar.current.startOfDay(for: now))))
+    for s in SessionScanner().scan(ledger: ledger, now: now) {
+        print("[\(s.status)] \(s.project) — \(s.title) — \(s.activity) (\(fmtAge(s.updated, now)), \(fmtTokens(s.tokens5h)))")
+        for a in s.agents { print("   ↳ \(a.label) [\(a.kind)] \(a.activity)") }
+    }
+    exit(0)
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

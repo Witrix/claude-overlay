@@ -1,0 +1,64 @@
+<img src="macos/icon/icon.png" width="128" alt="">
+
+# Claude overlay
+
+A small always-on-top panel that shows what Claude Code is doing right now:
+
+- your plan quotas (5-hour session, week, per model) with time until reset;
+- tokens used in the last 5 hours and today;
+- every open Claude Code session: project, status, title and last action;
+- the subagents each session is running, and what they are doing.
+
+It reads Claude Code's local files in `~/.claude` (or `$CLAUDE_CONFIG_DIR`). For quotas it calls
+`https://api.anthropic.com/api/oauth/usage` with your Claude Code login token. This endpoint is not
+documented by Anthropic and may change.
+
+## macOS
+
+Native Swift app, no dependencies (macOS 14+, Xcode command line tools).
+
+```sh
+cd macos
+./build.sh
+open ClaudeOverlay.app
+```
+
+The token is read from the macOS keychain: on first launch, allow access to
+`Claude Code-credentials`. The ✨ menu bar icon shows/hides the panel, toggles click-through and
+collapses it. Drag the panel to move it.
+
+## Linux
+
+Python 3 + GTK 3.
+
+```sh
+# Debian / Ubuntu
+sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1
+# Fedora
+sudo dnf install python3-gobject gtk3 gtk-layer-shell
+# Arch
+sudo pacman -S python-gobject gtk3 gtk-layer-shell
+
+python3 linux/claude_overlay.py
+```
+
+The token is read from `~/.claude/.credentials.json`.
+
+- **X11**: the panel stays on top and on every workspace. Drag it to move it.
+- **Wayland on KDE, Sway, Hyprland…**: the panel uses `gtk-layer-shell` and is pinned to the
+  top-right corner. Change the margins with `margin_top` / `margin_right` in
+  `~/.config/claude-overlay/config.json`.
+- **Wayland on GNOME**: GNOME does not support layer-shell. The panel opens as a normal window;
+  keep it on top with Alt+Space → "Always on Top", or run it under XWayland with
+  `GDK_BACKEND=x11 python3 linux/claude_overlay.py`.
+
+Right-click the panel to collapse it, refresh quotas or quit.
+
+## Debug
+
+Both versions can print the current state to the terminal:
+
+```sh
+macos/ClaudeOverlay.app/Contents/MacOS/ClaudeOverlay --dump
+python3 linux/claude_overlay.py --dump
+```

@@ -1,0 +1,652 @@
+#!/usr/bin/env python3
+import json
+import os
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from pathlib import Path
+
+CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
+PROJECTS_DIR = CLAUDE_DIR / "projects"
+SESSIONS_DIR = CLAUDE_DIR / "sessions"
+CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "claude-overlay" / "config.json"
+
+QUOTA_LABELS = {
+    "five_hour": "Session 5 h",
+    "seven_day": "Semaine",
+    "seven_day_opus": "Semaine Opus",
+    "seven_day_sonnet": "Semaine Sonnet",
+    "seven_day_oauth_apps": "Semaine apps",
+}
+QUOTA_ORDER = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
+
+
+def parse_date(s):
+    if not isinstance(s, str):
+        return None
+    try:
+        return datetime.fromisoformat(s.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def read_tail(path, size):
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            end = f.tell()
+            start = max(0, end - size)
+            f.seek(start)
+            data = f.read()
+    except OSError:
+        return []
+    lines = data.split(b"\n")
+    if start > 0 and lines:
+        lines = lines[1:]
+    out = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            out.append(json.loads(line))
+        except ValueError:
+            pass
+    return out
+
+
+def shorten(s, n=90):
+    line = (s or "").strip().split("\n")[0].strip()
+    return line[:n] + "…" if len(line) > n else line
+
+
+def describe_tool(name, inp):
+    file = os.path.basename(inp.get("file_path", "")) or None
+    if name == "Bash":
+        return "⌘ " + shorten(inp.get("description") or inp.get("command") or "Bash")
+    if name == "Read":
+        return "📖 " + (file or name)
+    if name in ("Edit", "MultiEdit"):
+        return "✏️ " + (file or name)
+    if name == "Write":
+        return "📝 " + (file or name)
+    if name in ("Grep", "Glob"):
+        return "🔍 " + shorten(inp.get("pattern") or name)
+    if name in ("Agent", "Task"):
+        return "🤖 " + shorten(inp.get("description") or "agent")
+    if name == "WebSearch":
+        return "🌐 " + shorten(inp.get("query") or name)
+    if name == "WebFetch":
+        return "🌐 " + shorten(inp.get("url") or name)
+    if name == "TodoWrite":
+        return "☑️ todo list"
+    if name == "Skill":
+        return "📚 skill " + str(inp.get("skill", ""))
+    if name.startswith("mcp__"):
+        parts = [p for p in name.split("_") if p]
+        return "🔌 " + "_".join(parts[-2:])
+    return "🛠 " + name
+
+
+def last_activity(entries):
+    for o in reversed(entries):
+        if o.get("type") != "assistant":
+            continue
+        content = (o.get("message") or {}).get("content")
+        if not isinstance(content, list) or not content:
+            continue
+        block = content[-1]
+        date = parse_date(o.get("timestamp"))
+        kind = block.get("type")
+        if kind == "tool_use":
+            return describe_tool(block.get("name", "?"), block.get("input") or {}), date
+        if kind == "text":
+            return "💬 " + shorten(block.get("text", "")), date
+        if kind in ("thinking", "redacted_thinking"):
+            return "💭 réfléchit…", date
+    return "", None
+
+
+def cutoff_time():
+    now = time.time()
+    start_of_day = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    return min(start_of_day, now - 5 * 3600)
+
+
+class Ledger:
+    def __init__(self):
+        self.offsets = {}
+        self.seen = set()
+        self.events = []
+
+    def scan(self):
+        cutoff = cutoff_time()
+        for path in PROJECTS_DIR.rglob("*.jsonl"):
+            try:
+                st = path.stat()
+            except OSError:
+                continue
+            if st.st_mtime < cutoff:
+                continue
+            key = str(path)
+            off = self.offsets.get(key, 0)
+            if st.st_size < off:
+                off = 0
+            if st.st_size == off:
+                continue
+            try:
+                with open(path, "rb") as f:
+                    f.seek(off)
+                    data = f.read()
+            except OSError:
+                continue
+            last_nl = data.rfind(b"\n")
+            if last_nl < 0:
+                continue
+            chunk = data[: last_nl + 1]
+            self.offsets[key] = off + len(chunk)
+            for line in chunk.split(b"\n"):
+                if b'"usage"' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                if o.get("type") != "assistant":
+                    continue
+                msg = o.get("message") or {}
+                usage = msg.get("usage")
+                date = parse_date(o.get("timestamp"))
+                if not usage or date is None or date < cutoff:
+                    continue
+                uid = f"{msg.get('id', '')}|{o.get('requestId', '')}"
+                if uid in self.seen:
+                    continue
+                self.seen.add(uid)
+                tokens = sum(int(usage.get(k) or 0) for k in ("input_tokens", "cache_creation_input_tokens", "output_tokens"))
+                self.events.append((date, tokens, o.get("sessionId", "")))
+        self.events = [e for e in self.events if e[0] >= cutoff]
+
+    def total(self, since, session=None):
+        return sum(t for d, t, s in self.events if d >= since and (session is None or s == session))
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+class SessionScanner:
+    def __init__(self):
+        self.transcripts = {}
+        self.titles = {}
+
+    def transcript(self, sid):
+        p = self.transcripts.get(sid)
+        if p and p.exists():
+            return p
+        for d in PROJECTS_DIR.iterdir() if PROJECTS_DIR.exists() else []:
+            candidate = d / f"{sid}.jsonl"
+            if candidate.exists():
+                self.transcripts[sid] = candidate
+                return candidate
+        return None
+
+    def title(self, sid, path, tail):
+        for o in reversed(tail):
+            if o.get("type") == "ai-title" and o.get("aiTitle"):
+                self.titles[sid] = o["aiTitle"]
+                return o["aiTitle"]
+        if sid in self.titles:
+            return self.titles[sid]
+        t = ""
+        for o in reversed(read_tail(path, 8_000_000)):
+            if o.get("type") == "ai-title" and o.get("aiTitle"):
+                t = o["aiTitle"]
+                break
+        self.titles[sid] = t
+        return t
+
+    def agents(self, path, now):
+        d = path.with_suffix("") / "subagents"
+        rows = []
+        if not d.is_dir():
+            return rows
+        for meta in d.glob("*.meta.json"):
+            base = meta.name[: -len(".meta.json")]
+            log = d / f"{base}.jsonl"
+            try:
+                updated = log.stat().st_mtime
+            except OSError:
+                continue
+            age = now - updated
+            if age >= 600:
+                continue
+            try:
+                m = json.loads(meta.read_text())
+            except (OSError, ValueError):
+                continue
+            finished = m.get("finished")
+            running = finished is False or (finished is None and age < 60)
+            if not running and age >= 20:
+                continue
+            act, _ = last_activity(read_tail(log, 96_000))
+            rows.append({
+                "label": m.get("description") or base,
+                "kind": m.get("agentType") or "agent",
+                "activity": act if running else "✅ terminé",
+                "running": running,
+                "updated": updated,
+            })
+        return sorted(rows, key=lambda r: -r["updated"])
+
+    def scan(self, ledger, now):
+        rows = []
+        if not SESSIONS_DIR.exists():
+            return rows
+        for f in SESSIONS_DIR.glob("*.json"):
+            try:
+                o = json.loads(f.read_text())
+            except (OSError, ValueError):
+                continue
+            sid = o.get("sessionId")
+            pid = int(o.get("pid") or 0)
+            if not sid or pid <= 0 or not pid_alive(pid):
+                continue
+            cwd = o.get("cwd", "")
+            updated = (o.get("updatedAt") or 0) / 1000
+            activity, title, agents = "", "", []
+            path = self.transcript(sid)
+            if path:
+                tail = read_tail(path, 160_000)
+                activity, date = last_activity(tail)
+                if date:
+                    updated = max(updated, date)
+                title = self.title(sid, path, tail)
+                agents = self.agents(path, now)
+            rows.append({
+                "project": os.path.basename(cwd) or o.get("name", "?"),
+                "status": o.get("status", "?"),
+                "title": title,
+                "activity": activity,
+                "updated": updated,
+                "tokens5h": ledger.total(now - 5 * 3600, sid),
+                "agents": agents,
+            })
+        return sorted(rows, key=lambda r: (r["status"] != "busy", -r["updated"]))
+
+
+class QuotaFetcher:
+    def __init__(self):
+        self.token = None
+
+    def read_token(self):
+        try:
+            o = json.loads((CLAUDE_DIR / ".credentials.json").read_text())
+            return (o.get("claudeAiOauth") or {}).get("accessToken")
+        except (OSError, ValueError):
+            return None
+
+    def fetch(self, retry=True):
+        if not self.token:
+            self.token = self.read_token()
+        if not self.token:
+            return None, "Token Claude introuvable (~/.claude/.credentials.json)"
+        req = urllib.request.Request(
+            "https://api.anthropic.com/api/oauth/usage",
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "anthropic-beta": "oauth-2025-04-20",
+                "User-Agent": "claude-overlay",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                o = json.loads(r.read())
+        except urllib.error.HTTPError as e:
+            if e.code == 401 and retry:
+                self.token = None
+                return self.fetch(retry=False)
+            return None, f"Quota indisponible (HTTP {e.code})"
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            return None, f"Quota indisponible ({e})"
+        rows = []
+        for k, v in o.items():
+            if not isinstance(v, dict) or not isinstance(v.get("utilization"), (int, float)):
+                continue
+            rows.append({
+                "id": k,
+                "label": QUOTA_LABELS.get(k, k.replace("_", " ")),
+                "pct": float(v["utilization"]),
+                "resets_at": parse_date(v.get("resets_at")),
+            })
+        rows.sort(key=lambda r: (QUOTA_ORDER.index(r["id"]) if r["id"] in QUOTA_ORDER else 99, r["id"]))
+        return rows, None
+
+
+def fmt_tokens(n):
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.0f}k"
+    return str(n)
+
+
+def fmt_age(t, now):
+    s = int(max(0, now - t))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60} min"
+    return f"{s // 3600} h"
+
+
+def fmt_reset(t, now):
+    if not t:
+        return ""
+    s = int(max(0, t - now))
+    h, m = s // 3600, (s % 3600) // 60
+    if h >= 24:
+        return f"↻ {h // 24}j {h % 24}h"
+    return f"↻ {h}h{m:02d}" if h else f"↻ {m} min"
+
+
+def quota_level(p):
+    return "high" if p >= 90 else "mid" if p >= 70 else "low"
+
+
+STATUS_LABELS = {"busy": "travaille", "idle": "en attente"}
+
+
+def dump():
+    ledger = Ledger()
+    ledger.scan()
+    now = time.time()
+    start_of_day = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    print("tokens 5h:", fmt_tokens(ledger.total(now - 5 * 3600)), "today:", fmt_tokens(ledger.total(start_of_day)))
+    for s in SessionScanner().scan(ledger, now):
+        print(f"[{s['status']}] {s['project']} — {s['title']} — {s['activity']} ({fmt_age(s['updated'], now)}, {fmt_tokens(s['tokens5h'])})")
+        for a in s["agents"]:
+            print(f"   ↳ {a['label']} [{a['kind']}] {a['activity']}")
+    if "--quota" in sys.argv:
+        rows, err = QuotaFetcher().fetch()
+        for r in rows or []:
+            print(f"quota {r['label']}: {r['pct']:.0f} % {fmt_reset(r['resets_at'], now)}")
+        if err:
+            print(err)
+
+
+CSS = b"""
+window { background-color: transparent; }
+.panel {
+  background-color: rgba(24, 24, 28, 0.88);
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  padding: 12px;
+  color: #eee;
+}
+.title { font-weight: bold; font-size: 13px; }
+.small { font-size: 10px; }
+.dim { color: rgba(255, 255, 255, 0.55); }
+.label { font-size: 11px; }
+.bold { font-weight: 600; }
+.card { background-color: rgba(255, 255, 255, 0.06); border-radius: 8px; padding: 8px; }
+.dot-busy { color: #34c759; }
+.dot-idle { color: #8e8e93; }
+.dot-other { color: #ff9f0a; }
+.dot-agent { color: #0a84ff; }
+.warn { color: #ff9f0a; font-size: 10px; }
+.flat { background: none; border: none; box-shadow: none; padding: 0 4px; color: #eee; min-height: 0; min-width: 0; }
+progressbar trough { min-height: 5px; border-radius: 3px; background-color: rgba(255, 255, 255, 0.12); border: none; }
+progressbar progress { min-height: 5px; border-radius: 3px; border: none; }
+progressbar.low progress { background-color: #34c759; }
+progressbar.mid progress { background-color: #ff9f0a; }
+progressbar.high progress { background-color: #ff453a; }
+"""
+
+
+def run_gui():
+    import gi
+
+    gi.require_version("Gtk", "3.0")
+    layer_shell = None
+    if os.environ.get("WAYLAND_DISPLAY"):
+        try:
+            gi.require_version("GtkLayerShell", "0.1")
+            from gi.repository import GtkLayerShell as layer_shell
+        except (ValueError, ImportError):
+            layer_shell = None
+    from gi.repository import Gdk, GLib, Gtk
+
+    class Overlay:
+        def __init__(self):
+            self.config = self.load_config()
+            self.ledger = Ledger()
+            self.scanner = SessionScanner()
+            self.quotas = QuotaFetcher()
+            self.quota_rows = []
+            self.quota_error = None
+            self.last_quota = 0
+            self.sessions = []
+
+            provider = Gtk.CssProvider()
+            provider.load_from_data(CSS)
+            Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+
+            self.win = Gtk.Window(title="Claude overlay")
+            screen = self.win.get_screen()
+            visual = screen.get_rgba_visual()
+            if visual:
+                self.win.set_visual(visual)
+            self.win.set_app_paintable(True)
+            self.win.set_decorated(False)
+            self.win.set_resizable(False)
+            self.win.set_skip_taskbar_hint(True)
+            self.win.set_skip_pager_hint(True)
+            self.win.set_accept_focus(False)
+            self.win.connect("destroy", Gtk.main_quit)
+
+            self.use_layer = bool(layer_shell) and getattr(layer_shell, "is_supported", lambda: True)()
+            if self.use_layer:
+                layer_shell.init_for_window(self.win)
+                layer_shell.set_layer(self.win, layer_shell.Layer.OVERLAY)
+                layer_shell.set_anchor(self.win, layer_shell.Edge.TOP, True)
+                layer_shell.set_anchor(self.win, layer_shell.Edge.RIGHT, True)
+                layer_shell.set_margin(self.win, layer_shell.Edge.TOP, int(self.config.get("margin_top", 20)))
+                layer_shell.set_margin(self.win, layer_shell.Edge.RIGHT, int(self.config.get("margin_right", 20)))
+            else:
+                self.win.set_type_hint(Gdk.WindowTypeHint.UTILITY)
+                self.win.set_keep_above(True)
+                self.win.stick()
+                if "x" in self.config and "y" in self.config:
+                    self.win.move(int(self.config["x"]), int(self.config["y"]))
+                else:
+                    geo = Gdk.Display.get_default().get_monitor(0).get_workarea()
+                    self.win.move(geo.x + geo.width - 380, geo.y + 20)
+                self.win.connect("configure-event", self.on_configure)
+
+            events = Gtk.EventBox()
+            events.connect("button-press-event", self.on_press)
+            self.win.add(events)
+            self.root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            self.root.get_style_context().add_class("panel")
+            self.root.set_size_request(360, -1)
+            events.add(self.root)
+
+            self.menu = Gtk.Menu()
+            for label, cb in (("Réduire / déplier", self.toggle_collapsed),
+                              ("Rafraîchir les quotas", self.refresh_quota),
+                              ("Quitter", lambda *_: Gtk.main_quit())):
+                item = Gtk.MenuItem(label=label)
+                item.connect("activate", cb)
+                self.menu.append(item)
+            self.menu.show_all()
+
+            self.win.show_all()
+            self.tick()
+            GLib.timeout_add(1500, self.tick)
+
+        def load_config(self):
+            try:
+                return json.loads(CONFIG_FILE.read_text())
+            except (OSError, ValueError):
+                return {}
+
+        def save_config(self):
+            try:
+                CONFIG_FILE.parent.mkdir(parents=True, exist_ok=True)
+                CONFIG_FILE.write_text(json.dumps(self.config))
+            except OSError:
+                pass
+
+        def on_configure(self, _w, event):
+            if (self.config.get("x"), self.config.get("y")) != (event.x, event.y):
+                self.config["x"], self.config["y"] = event.x, event.y
+                self.save_config()
+            return False
+
+        def on_press(self, _w, event):
+            if event.button == 3:
+                self.menu.popup_at_pointer(event)
+                return True
+            if event.button == 1 and not self.use_layer:
+                self.win.begin_move_drag(event.button, int(event.x_root), int(event.y_root), event.time)
+                return True
+            return False
+
+        def toggle_collapsed(self, *_):
+            self.config["collapsed"] = not self.config.get("collapsed", False)
+            self.save_config()
+            self.render()
+
+        def refresh_quota(self, *_):
+            self.last_quota = 0
+            self.tick()
+
+        def quota_done(self, rows, err):
+            if rows is not None:
+                self.quota_rows = rows
+            self.quota_error = err
+            self.render()
+            return False
+
+        def tick(self):
+            now = time.time()
+            if now - self.last_quota > 60:
+                self.last_quota = now
+
+                def work():
+                    rows, err = self.quotas.fetch()
+                    GLib.idle_add(self.quota_done, rows, err)
+
+                threading.Thread(target=work, daemon=True).start()
+            self.ledger.scan()
+            self.sessions = self.scanner.scan(self.ledger, now)
+            self.render()
+            return True
+
+        def label(self, text, *classes, ellipsize=True, xalign=0.0):
+            lb = Gtk.Label(label=text, xalign=xalign)
+            if ellipsize:
+                lb.set_ellipsize(3)
+                lb.set_max_width_chars(48)
+            for c in classes:
+                lb.get_style_context().add_class(c)
+            return lb
+
+        def dot(self, cls):
+            return self.label("●", cls, "small", ellipsize=False)
+
+        def render(self):
+            now = time.time()
+            start_of_day = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+            collapsed = self.config.get("collapsed", False)
+            busy = [s for s in self.sessions if s["status"] == "busy"]
+            for child in self.root.get_children():
+                self.root.remove(child)
+
+            header = Gtk.Box(spacing=6)
+            header.pack_start(self.dot("dot-busy" if busy else "dot-idle"), False, False, 0)
+            header.pack_start(self.label("Claude", "title", ellipsize=False), False, False, 0)
+            if collapsed and self.quota_rows:
+                q = self.quota_rows[0]
+                header.pack_start(self.label(f"{q['pct']:.0f} %", "label", "bold", ellipsize=False), False, False, 0)
+                header.pack_start(self.label(f"· {len(busy)} actives", "label", "dim", ellipsize=False), False, False, 0)
+            toggle = Gtk.Button(label="▴" if not collapsed else "▾")
+            toggle.get_style_context().add_class("flat")
+            toggle.connect("clicked", self.toggle_collapsed)
+            header.pack_end(toggle, False, False, 0)
+            totals = f"5h {fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {fmt_tokens(self.ledger.total(start_of_day))}"
+            header.pack_end(self.label(totals, "small", "dim", ellipsize=False), False, False, 0)
+            self.root.pack_start(header, False, False, 0)
+
+            if not collapsed:
+                if self.quota_error and not self.quota_rows:
+                    self.root.pack_start(self.label(self.quota_error, "warn"), False, False, 0)
+                for q in self.quota_rows:
+                    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                    line = Gtk.Box(spacing=6)
+                    line.pack_start(self.label(q["label"], "label", "bold", ellipsize=False), False, False, 0)
+                    line.pack_end(self.label(fmt_reset(q["resets_at"], now), "small", "dim", ellipsize=False), False, False, 0)
+                    line.pack_end(self.label(f"{q['pct']:.0f} %", "label", "bold", ellipsize=False), False, False, 0)
+                    bar = Gtk.ProgressBar()
+                    bar.set_fraction(max(0.0, min(1.0, q["pct"] / 100)))
+                    bar.get_style_context().add_class(quota_level(q["pct"]))
+                    box.pack_start(line, False, False, 0)
+                    box.pack_start(bar, False, False, 0)
+                    self.root.pack_start(box, False, False, 0)
+                if not self.sessions:
+                    self.root.pack_start(self.label("Aucune session Claude ouverte", "label", "dim"), False, False, 0)
+                for s in self.sessions:
+                    self.root.pack_start(self.session_card(s, now), False, False, 0)
+
+            self.root.show_all()
+            self.win.resize(1, 1)
+
+        def session_card(self, s, now):
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            card.get_style_context().add_class("card")
+            status_cls = {"busy": "dot-busy", "idle": "dot-idle"}.get(s["status"], "dot-other")
+            line = Gtk.Box(spacing=6)
+            line.pack_start(self.dot(status_cls), False, False, 0)
+            line.pack_start(self.label(s["project"], "label", "bold", ellipsize=False), False, False, 0)
+            line.pack_start(self.label(STATUS_LABELS.get(s["status"], s["status"]), "small", status_cls, ellipsize=False), False, False, 0)
+            line.pack_end(self.label(fmt_age(s["updated"], now), "small", "dim", ellipsize=False), False, False, 0)
+            line.pack_end(self.label(fmt_tokens(s["tokens5h"]), "small", "dim", ellipsize=False), False, False, 0)
+            card.pack_start(line, False, False, 0)
+            if s["title"]:
+                card.pack_start(self.label(s["title"], "label", "dim"), False, False, 0)
+            if s["activity"]:
+                card.pack_start(self.label(s["activity"], "label"), False, False, 0)
+            for a in s["agents"]:
+                row = Gtk.Box(spacing=5)
+                row.set_margin_start(6)
+                row.pack_start(self.label("↳", "label", "dim", ellipsize=False), False, False, 0)
+                col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=1)
+                top = Gtk.Box(spacing=5)
+                top.pack_start(self.dot("dot-agent" if a["running"] else "dot-idle"), False, False, 0)
+                top.pack_start(self.label(a["label"], "label", "bold"), True, True, 0)
+                top.pack_end(self.label(a["kind"], "small", "dim", ellipsize=False), False, False, 0)
+                col.pack_start(top, False, False, 0)
+                if a["activity"]:
+                    col.pack_start(self.label(a["activity"], "small", "dim"), False, False, 0)
+                row.pack_start(col, True, True, 0)
+                card.pack_start(row, False, False, 0)
+            return card
+
+    Overlay()
+    Gtk.main()
+
+
+if __name__ == "__main__":
+    if "--dump" in sys.argv:
+        dump()
+    else:
+        run_gui()
