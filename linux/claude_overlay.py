@@ -718,13 +718,14 @@ def run_gui():
 
         def build_menu(self, with_toggle):
             menu = Gtk.Menu()
+            arts_menu, skills_menu = Gtk.Menu(), Gtk.Menu()
             entries = [("Afficher / masquer", self.toggle_visible)] if with_toggle else []
             entries += [("Réduire / déplier", self.toggle_collapsed),
                         ("Rafraîchir les quotas", self.refresh_quota),
                         ("Mettre à jour depuis GitHub", self.update_from_github),
                         None,
-                        ("Derniers artifacts", Gtk.Menu()),
-                        ("Lancer un skill", Gtk.Menu()),
+                        ("Derniers artifacts", arts_menu),
+                        ("Lancer un skill", skills_menu),
                         ("Nettoyer les worktrees…", self.clean_worktrees),
                         None,
                         ("Quitter", lambda *_: Gtk.main_quit())]
@@ -738,7 +739,7 @@ def run_gui():
                 else:
                     item.connect("activate", entry[1])
                 menu.append(item)
-            self.extras.append((entries[-6][1], entries[-5][1]))
+            self.extras.append((arts_menu, skills_menu))
             menu.show_all()
             return menu
 
