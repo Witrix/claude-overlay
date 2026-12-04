@@ -1,6 +1,7 @@
 import Cocoa
 import SwiftUI
 import Darwin
+import ServiceManagement
 
 let claudeDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
 let projectsDir = claudeDir.appendingPathComponent("projects")
@@ -743,6 +744,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let quotaInterval: TimeInterval = 300
     var clickThroughItem: NSMenuItem!
     var updateItem: NSMenuItem!
+    var loginItem: NSMenuItem!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         hosting = FirstMouseHostingView(rootView: OverlayView(store: store))
@@ -775,6 +777,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(withTitle: "Réduire / déplier", action: #selector(toggleCollapsed), keyEquivalent: "")
         menu.addItem(withTitle: "Rafraîchir les quotas", action: #selector(refreshQuota), keyEquivalent: "")
         updateItem = menu.addItem(withTitle: "Mettre à jour depuis GitHub", action: #selector(updateFromGitHub), keyEquivalent: "")
+        loginItem = menu.addItem(withTitle: "Lancer au démarrage", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(.separator())
         for (title, sub) in [("Derniers artifacts", artifactsMenu), ("Lancer un skill", skillsMenu)] {
             sub.delegate = self
@@ -902,6 +906,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.ignoresMouseEvents.toggle()
         UserDefaults.standard.set(panel.ignoresMouseEvents, forKey: "clickThrough")
         clickThroughItem.state = panel.ignoresMouseEvents ? .on : .off
+    }
+
+    @objc func toggleLaunchAtLogin() {
+        let service = SMAppService.mainApp
+        do {
+            if service.status == .enabled { try service.unregister() } else { try service.register() }
+        } catch {
+            let alert = NSAlert()
+            alert.messageText = "Impossible de changer le lancement au démarrage"
+            alert.informativeText = error.localizedDescription
+            alert.runModal()
+        }
+        if service.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        loginItem.state = service.status == .enabled ? .on : .off
     }
 
     @objc func toggleCollapsed() {

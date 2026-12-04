@@ -20,6 +20,7 @@ PROJECTS_DIR = CLAUDE_DIR / "projects"
 SESSIONS_DIR = CLAUDE_DIR / "sessions"
 REPO_DIR = Path(__file__).resolve().parent.parent
 STARTED_COMMIT = subprocess.run(["git", "-C", str(REPO_DIR), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+AUTOSTART_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart" / "claude-overlay.desktop"
 CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "claude-overlay" / "config.json"
 
 QUOTA_LABELS = {
@@ -297,6 +298,19 @@ class Ledger:
 
     def total(self, since, session=None):
         return sum(t for d, t, s in self.events if d >= since and (session is None or s == session))
+
+
+def set_autostart(enabled):
+    if not enabled:
+        AUTOSTART_FILE.unlink(missing_ok=True)
+        return
+    script = Path(__file__).resolve()
+    exec_line = " ".join('"' + str(a).replace("\\", "\\\\").replace('"', '\\"') + '"' for a in (sys.executable, script))
+    AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
+    AUTOSTART_FILE.write_text(
+        "[Desktop Entry]\nType=Application\nName=Claude overlay\n"
+        f"Exec={exec_line}\nPath={script.parent}\nX-GNOME-Autostart-enabled=true\nTerminal=false\n"
+    )
 
 
 def pid_alive(pid):
@@ -622,6 +636,7 @@ def run_gui():
             self.linear = None
             self.next_extras = 0
             self.extras = []
+            self.autostart_items = []
             self.extras_state = None
 
             provider = Gtk.CssProvider()
@@ -723,6 +738,7 @@ def run_gui():
             entries += [("Réduire / déplier", self.toggle_collapsed),
                         ("Rafraîchir les quotas", self.refresh_quota),
                         ("Mettre à jour depuis GitHub", self.update_from_github),
+                        ("Lancer au démarrage", self.toggle_autostart, "check"),
                         None,
                         ("Derniers artifacts", arts_menu),
                         ("Lancer un skill", skills_menu),
@@ -732,6 +748,13 @@ def run_gui():
             for entry in entries:
                 if entry is None:
                     menu.append(Gtk.SeparatorMenuItem())
+                    continue
+                if len(entry) == 3:
+                    item = Gtk.CheckMenuItem(label=entry[0])
+                    item.set_active(AUTOSTART_FILE.exists())
+                    item.connect("toggled", entry[1])
+                    self.autostart_items.append(item)
+                    menu.append(item)
                     continue
                 item = Gtk.MenuItem(label=entry[0])
                 if isinstance(entry[1], Gtk.Menu):
@@ -866,6 +889,17 @@ def run_gui():
             self.indicator.set_label(text, "100% · 100%")
             details = [f"{q['label']} : {q['pct']:.0f} % {fmt_reset(q['resets_at'], time.time())}" for q in self.quota_rows]
             self.indicator.set_title("\n".join(details) or "Claude overlay")
+
+        def toggle_autostart(self, item):
+            enabled = item.get_active()
+            if enabled == AUTOSTART_FILE.exists():
+                return
+            try:
+                set_autostart(enabled)
+            except OSError as e:
+                print(f"autostart: {e}", file=sys.stderr)
+            for other in self.autostart_items:
+                other.set_active(AUTOSTART_FILE.exists())
 
         def toggle_collapsed(self, *_):
             self.config["collapsed"] = not self.config.get("collapsed", False)

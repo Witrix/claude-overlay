@@ -29,7 +29,9 @@ open ClaudeOverlay.app
 
 The token is read from the macOS keychain: on first launch, allow access to
 `Claude Code-credentials`. The ✨ menu bar icon shows/hides the panel, toggles click-through and
-collapses it. Drag the panel to move it.
+collapses it. Drag the panel to move it. Tick **Lancer au démarrage** in that menu to open the app
+when you log in (it appears in System Settings → General → Login Items; if macOS asks for approval,
+that pane opens).
 
 The same menu opens from the `⋯` button in the panel header. It also has:
 
@@ -122,7 +124,9 @@ The token is read from `~/.claude/.credentials.json`.
   keep it on top with Alt+Space → "Always on Top", or run it under XWayland with
   `GDK_BACKEND=x11 python3 linux/claude_overlay.py`.
 
-Right-click the panel to collapse it, refresh quotas or quit. The menu also has **Derniers
+Right-click the panel to collapse it, refresh quotas or quit. Tick **Lancer au démarrage** in that
+menu to start the overlay when you log in: it writes `~/.config/autostart/claude-overlay.desktop`,
+which runs this script with the same Python; untick it to remove the file. The menu also has **Derniers
 artifacts** and **Lancer un skill**, which work as on macOS (see above), with these differences:
 
 - the skill opens in the first terminal found (`x-terminal-emulator`, `gnome-terminal`, `konsole`,
