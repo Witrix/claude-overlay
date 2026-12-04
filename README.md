@@ -159,7 +159,8 @@ The key is only sent to `https://api.linear.app/graphql`.
 Other behaviours:
 
 - **Click a session** to bring its app to the front. VS Code opens the window of the session's
-  folder; Terminal and other apps are raised, not the exact tab.
+  folder, and the session's own tab when it runs in the Claude extension; Terminal and other apps
+  are raised, not the exact tab.
 - **Quota notifications**: a notification with a sound when a quota crosses 80 %, then 95 %. macOS
   shows them under "Script Editor"; allow its notifications in System Settings if none appear.
 - **Keep the display awake**: the **Garder l'écran allumé** button under the quotas runs

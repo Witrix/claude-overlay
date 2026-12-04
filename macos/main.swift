@@ -145,6 +145,8 @@ struct SessionRow: Identifiable, Equatable {
     let pid: Int32
     let agents: [AgentRow]
     let cwd: String
+    let sessionId: String
+    let inExtension: Bool
 }
 
 struct QuotaRow: Identifiable, Equatable, Codable {
@@ -385,7 +387,9 @@ final class SessionScanner {
                                    tokens5h: ledger.total(since: now.addingTimeInterval(-5 * 3600), session: sid),
                                    pid: Int32(pid),
                                    agents: agentRows,
-                                   cwd: cwd))
+                                   cwd: cwd,
+                                   sessionId: sid,
+                                   inExtension: o["entrypoint"] as? String == "claude-vscode"))
         }
         return rows.sorted {
             if ($0.status == "busy") != ($1.status == "busy") { return $0.status == "busy" }
@@ -772,12 +776,21 @@ func ownerApp(_ pid: pid_t) -> NSRunningApplication? {
     return nil
 }
 
-// ponytail: VS Code gets the window of the session's folder, other apps are only brought to front
-// (not the exact tab); per-terminal AppleScript by tty if that matters.
+// ponytail: VS Code gets the window of the session's folder, plus the session's own tab when it runs
+// in the Claude extension; other apps are only brought to front (not the exact tab), per-terminal
+// AppleScript by tty if that matters.
 func focusSession(_ s: SessionRow) {
     guard let app = ownerApp(s.pid) else { return }
-    if let bundle = app.bundleURL, app.bundleIdentifier?.hasPrefix("com.microsoft.VSCode") == true {
-        NSWorkspace.shared.open([URL(fileURLWithPath: s.cwd)], withApplicationAt: bundle, configuration: NSWorkspace.OpenConfiguration())
+    if let bundle = app.bundleURL, let id = app.bundleIdentifier, id.hasPrefix("com.microsoft.VSCode") {
+        let config = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.open([URL(fileURLWithPath: s.cwd)], withApplicationAt: bundle, configuration: config) { _, _ in
+            let scheme = id.hasSuffix("Insiders") ? "vscode-insiders" : "vscode"
+            guard s.inExtension, let link = URL(string: "\(scheme)://anthropic.claude-code/open?session=\(s.sessionId)") else { return }
+            // The link goes to whichever VS Code window is frontmost, so let the folder's window get there first.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                NSWorkspace.shared.open([link], withApplicationAt: bundle, configuration: config)
+            }
+        }
     } else {
         app.activate(options: [.activateAllWindows])
     }
