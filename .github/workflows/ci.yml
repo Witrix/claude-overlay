@@ -26,8 +26,8 @@ jobs:
         run: ./macos/build.sh
       - name: Check the bundle
         run: |
-          codesign --verify --deep --strict macos/ClaudeOverlay.app
-          test -x macos/ClaudeOverlay.app/Contents/MacOS/ClaudeOverlay
+          codesign --verify --deep --strict macos/WorkOverlay.app
+          test -x macos/WorkOverlay.app/Contents/MacOS/WorkOverlay
       - name: Check the signing tool
         run: swiftc -typecheck release/sign.swift
 
@@ -37,11 +37,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Compile the script
-        run: python3 -m py_compile linux/claude_overlay.py
+        run: python3 -m py_compile linux/work_overlay.py
       - name: Check the release stamp
-        run: test "$(grep -c '^VERSION = "dev"$' linux/claude_overlay.py)" = 1
+        run: test "$(grep -c '^VERSION = "dev"$' linux/work_overlay.py)" = 1
       - name: Compile the Windows script
-        run: python3 -m py_compile windows/claude_overlay.py
+        run: python3 -m py_compile windows/work_overlay.py
 
   windows:
     name: Run Windows
@@ -49,6 +49,6 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Check the data layer
-        run: python windows/claude_overlay.py --dump
+        run: python windows/work_overlay.py --dump
       - name: Open the panel and the tray icon
-        run: python windows/claude_overlay.py --smoke
+        run: python windows/work_overlay.py --smoke

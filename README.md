@@ -23,10 +23,10 @@ Code must be installed and logged in. Once installed, the overlay offers its own
 **macOS** (14+, Apple silicon)
 
 ```sh
-curl -LO https://github.com/Witrix/work-overlay/releases/latest/download/ClaudeOverlay.zip
-unzip ClaudeOverlay.zip && rm ClaudeOverlay.zip
-mv ClaudeOverlay.app /Applications/
-open /Applications/ClaudeOverlay.app
+curl -LO https://github.com/Witrix/work-overlay/releases/latest/download/WorkOverlay.zip
+unzip WorkOverlay.zip && rm WorkOverlay.zip
+mv WorkOverlay.app /Applications/
+open /Applications/WorkOverlay.app
 ```
 
 On first launch, allow access to `Claude Code-credentials` in the keychain. More in
@@ -38,23 +38,27 @@ Install the system packages listed in [Linux](#linux), then:
 
 ```sh
 mkdir -p ~/work-overlay && cd ~/work-overlay
-curl -L https://github.com/Witrix/work-overlay/releases/latest/download/claude-overlay-linux.tar.gz | tar -xz
-python3 linux/claude_overlay.py
+curl -L https://github.com/Witrix/work-overlay/releases/latest/download/work-overlay-linux.tar.gz | tar -xz
+python3 linux/work_overlay.py
 ```
 
 **Windows** (10 or 11, Python 3.9+), in PowerShell:
 
 ```powershell
 mkdir $HOME\work-overlay; cd $HOME\work-overlay
-curl.exe -LO https://github.com/Witrix/work-overlay/releases/latest/download/claude-overlay-windows.tar.gz
-tar -xzf claude-overlay-windows.tar.gz
-pythonw windows\claude_overlay.py
+curl.exe -LO https://github.com/Witrix/work-overlay/releases/latest/download/work-overlay-windows.tar.gz
+tar -xzf work-overlay-windows.tar.gz
+pythonw windows\work_overlay.py
 ```
 
 More in [Windows](#windows).
 
 To start it at every login, tick **Lancer au démarrage** in the overlay's menu. To run it from the
 sources instead, clone the repository and follow the section of your platform.
+
+The app was called Claude overlay before. A copy installed under that name cannot update itself to
+this one: install it again with the commands above, then delete the old copy. Your Linear key and
+your Linux settings are picked up from the old name.
 
 ## How it works
 
@@ -76,12 +80,12 @@ Xcode command line tools):
 ```sh
 cd macos
 ./build.sh
-open ClaudeOverlay.app
+open WorkOverlay.app
 ```
 
-Or download `ClaudeOverlay.zip` from the latest release and unzip it. The app is not notarized, so
+Or download `WorkOverlay.zip` from the latest release and unzip it. The app is not notarized, so
 macOS blocks a copy downloaded with a browser: clear the quarantine flag once with
-`xattr -dr com.apple.quarantine ClaudeOverlay.app`.
+`xattr -dr com.apple.quarantine WorkOverlay.app`.
 
 The token is read from the macOS keychain: on first launch, allow access to
 `Claude Code-credentials`. The ✨ menu bar icon shows/hides the panel, toggles click-through and
@@ -121,7 +125,7 @@ Set it up once:
    displayed while you paste).
 
    ```sh
-   security add-generic-password -s claude-overlay-linear -a "$USER" -w
+   security add-generic-password -s work-overlay-linear -a "$USER" -w
    ```
 
 3. Wait a minute: the overlay reads the key again every 60 seconds, no restart needed. To check
@@ -142,8 +146,8 @@ Use it:
 To change the key, run the same command with `-U`. To remove it:
 
 ```sh
-security add-generic-password -U -s claude-overlay-linear -a "$USER" -w
-security delete-generic-password -s claude-overlay-linear
+security add-generic-password -U -s work-overlay-linear -a "$USER" -w
+security delete-generic-password -s work-overlay-linear
 ```
 
 The key is only sent to `https://api.linear.app/graphql`.
@@ -167,10 +171,10 @@ sudo dnf install python3-gobject gtk3 gtk-layer-shell libayatana-appindicator-gt
 # Arch
 sudo pacman -S python-gobject gtk3 gtk-layer-shell libayatana-appindicator
 
-python3 linux/claude_overlay.py
+python3 linux/work_overlay.py
 ```
 
-Run it from a clone, or from `claude-overlay-linux.tar.gz` of the latest release, which holds the
+Run it from a clone, or from `work-overlay-linux.tar.gz` of the latest release, which holds the
 script and `clean-worktrees.sh`.
 
 The token is read from `~/.claude/.credentials.json`.
@@ -178,19 +182,19 @@ The token is read from `~/.claude/.credentials.json`.
 - **X11**: the panel stays on top and on every workspace. Drag it to move it.
 - **Wayland on KDE, Sway, Hyprland…**: the panel uses `gtk-layer-shell` and is pinned to the
   top-right corner. Change the margins with `margin_top` / `margin_right` in
-  `~/.config/claude-overlay/config.json`.
+  `~/.config/work-overlay/config.json`.
 - **Wayland on GNOME**: GNOME does not support layer-shell. The panel opens as a normal window;
   keep it on top with Alt+Space → "Always on Top", or run it under XWayland with
-  `GDK_BACKEND=x11 python3 linux/claude_overlay.py`.
+  `GDK_BACKEND=x11 python3 linux/work_overlay.py`.
 
 Right-click the panel to collapse it, refresh quotas or quit. Tick **Lancer au démarrage** in that
-menu to start the overlay when you log in: it writes `~/.config/autostart/claude-overlay.desktop`,
+menu to start the overlay when you log in: it writes `~/.config/autostart/work-overlay.desktop`,
 which runs this script with the same Python; untick it to remove the file. The menu also has **Derniers
 artifacts** and **Lancer un skill**, which work as on macOS (see above), with these differences:
 
 - the skill opens in the first terminal found (`x-terminal-emulator`, `gnome-terminal`, `konsole`,
   `xfce4-terminal`, `kitty`, `alacritty`, `foot`, `xterm`). To pick another one, set `terminal` in
-  `~/.config/claude-overlay/config.json` to the command that runs a program, e.g.
+  `~/.config/work-overlay/config.json` to the command that runs a program, e.g.
   `"terminal": "wezterm start --"`;
 - the Linear key goes in the same file, `"linear_api_key": "lin_api_…"`, or in the
   `LINEAR_API_KEY` environment variable.
@@ -206,11 +210,11 @@ Python 3.9+ from python.org or the Microsoft Store, no other dependency (Windows
 follows Claude Code installed on Windows itself: sessions running inside WSL are not seen.
 
 ```powershell
-pythonw windows\claude_overlay.py
+pythonw windows\work_overlay.py
 ```
 
 `pythonw` starts it without a console window. Run it from a clone, or from
-`claude-overlay-windows.tar.gz` of the latest release (`tar -xzf` unpacks it): keep the `windows`
+`work-overlay-windows.tar.gz` of the latest release (`tar -xzf` unpacks it): keep the `windows`
 and `linux` folders side by side, the Windows script loads the data code from the Linux one.
 
 The token is read from `%USERPROFILE%\.claude\.credentials.json`.
@@ -222,7 +226,7 @@ menu has the same entries as on Linux, with these differences:
 
 - **Clics à travers** lets clicks go through the panel to the window below. Untick it from the
   icon's menu.
-- **Lancer au démarrage** writes a `ClaudeOverlay` value in the registry key
+- **Lancer au démarrage** writes a `WorkOverlay` value in the registry key
   `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; untick it to remove the value.
 - **Lancer un skill** opens PowerShell (`pwsh` when installed, else Windows PowerShell). With
   Windows PowerShell 5.1, a `"` typed in the arguments does not reach the skill.
@@ -231,7 +235,7 @@ menu has the same entries as on Linux, with these differences:
   gentler signal for a console program.
 - A notification with a sound when a quota crosses 80 %, then 95 %. Windows shows it under
   "Python".
-- The Linear key goes in `%APPDATA%\claude-overlay\config.json`, `"linear_api_key": "lin_api_…"`,
+- The Linear key goes in `%APPDATA%\work-overlay\config.json`, `"linear_api_key": "lin_api_…"`,
   or in the `LINEAR_API_KEY` environment variable.
 
 ## Updates
@@ -259,7 +263,7 @@ offers the latest release.
 
 To publish releases from a fork, create your own key pair with `swift release/sign.swift keygen`,
 put the public key in `updatePublicKey` (`macos/main.swift`) and `UPDATE_PUBLIC_KEY`
-(`linux/claude_overlay.py`), set `updateRepo` / `UPDATE_REPO`, and save the private key as the
+(`linux/work_overlay.py`), set `updateRepo` / `UPDATE_REPO`, and save the private key as the
 `RELEASE_SIGNING_KEY` Actions secret. `release/package.sh 1.2.3` builds the same files locally in
 `dist/`.
 
@@ -268,7 +272,7 @@ put the public key in `updatePublicKey` (`macos/main.swift`) and `UPDATE_PUBLIC_
 Every version can print the current state to the terminal:
 
 ```sh
-macos/ClaudeOverlay.app/Contents/MacOS/ClaudeOverlay --dump
-python3 linux/claude_overlay.py --dump
-python windows\claude_overlay.py --dump
+macos/WorkOverlay.app/Contents/MacOS/WorkOverlay --dump
+python3 linux/work_overlay.py --dump
+python windows\work_overlay.py --dump
 ```
