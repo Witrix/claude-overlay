@@ -333,6 +333,21 @@ def recent_projects():
     return seen
 
 
+def parse_worktrees(text):
+    out = []
+    for line in text.splitlines():
+        f = line.split("\t")
+        if len(f) == 4:
+            out.append({"repo": f[0], "dir": f[1], "branch": f[2], "state": f[3]})
+    return out
+
+
+def worktree_state_label(state):
+    if state.startswith("merged"):
+        return "fusionnée"
+    return {"kept: local changes": "changements non commités", "kept: detached HEAD": "HEAD détachée"}.get(state, "non fusionnée")
+
+
 def valid_branch(b):
     return not b.startswith("-") and re.fullmatch(r"[A-Za-z0-9._/-]+", b) is not None
 
@@ -382,10 +397,111 @@ def fetch_linear(key):
             nodes = json.load(resp)["data"]["viewer"]["assignedIssues"]["nodes"]
     except (OSError, ValueError, KeyError, TypeError):
         return None
-    return [{"id": n["identifier"], "title": n.get("title") or "",
-             "branch": issue_branch(n.get("branchName") or n["identifier"].lower(), n.get("title") or "",
-                                    [l["name"] for l in (n.get("labels") or {}).get("nodes", [])])}
-            for n in nodes]
+    out = []
+    for n in nodes:
+        labels = [l["name"] for l in (n.get("labels") or {}).get("nodes", [])]
+        out.append({"id": n["identifier"], "title": n.get("title") or "",
+                    "branch": issue_branch(n.get("branchName") or n["identifier"].lower(), n.get("title") or "", labels)})
+    return out
+
+
+ROUTINES_FILE = CONFIG_FILE.parent / "routines.json"
+
+EXAMPLE_ROUTINES = """[
+  {
+    "name": "Point du matin",
+    "at": "09:00",
+    "days": ["mon", "tue", "wed", "thu", "fri"],
+    "cwd": "~",
+    "prompt": "Résume ce que j'ai fait hier dans mes dépôts git (commits, branches, changements non commités) et dis-moi ce qui reste en cours."
+  },
+  {
+    "name": "Branches à nettoyer",
+    "cwd": "~",
+    "ui": "choices",
+    "model": "haiku",
+    "effort": "low",
+    "prompt": "Dans mes dépôts git, trouve les branches locales déjà fusionnées. Pour chacune, propose la commande git qui la supprime."
+  }
+]
+"""
+
+CHOICES_INSTRUCTION = (
+    "\n\nRun without asking anything and change nothing. Return what you would propose as `choices`: "
+    "`section` is a short heading that groups choices, `label` one line naming the item, `detail` an "
+    "optional short note, and `launch` the Claude sessions to open if the user picks it, each with the "
+    "folder (`cwd`) and the prompt to run there (a skill such as `/name args`, or plain text). An item "
+    "with nothing to run has an empty `launch`."
+)
+
+CHOICES_SCHEMA = json.dumps({"type": "object", "required": ["choices"], "properties": {"choices": {"type": "array", "items": {
+    "type": "object", "required": ["section", "label", "launch"], "properties": {
+        "section": {"type": "string"}, "label": {"type": "string"}, "detail": {"type": "string"},
+        "launch": {"type": "array", "items": {"type": "object", "required": ["cwd", "prompt"],
+                                              "properties": {"cwd": {"type": "string"}, "prompt": {"type": "string"}}}}}}}}})
+
+
+def choices_command(r):
+    """Run in a login shell so `claude` is on the PATH, as in a terminal."""
+    q = shlex.quote
+    cmd = (f"cd {q(os.path.expanduser(r['cwd']))} && claude -p {q(r['prompt'] + CHOICES_INSTRUCTION)} "
+           f"--output-format json --json-schema {q(CHOICES_SCHEMA)}")
+    return cmd + (" --allowedTools " + " ".join(q(t) for t in r["allowed_tools"]) if r["allowed_tools"] else "") + model_flags(r)
+
+
+def model_flags(r):
+    return (f" --model {shlex.quote(r['model'])}" if r.get("model") else "") + (f" --effort {shlex.quote(r['effort'])}" if r.get("effort") else "")
+
+
+def permission_flag(r):
+    return f" --permission-mode {shlex.quote(r['permission_mode'])}" if r.get("permission_mode") else ""
+
+
+def parse_choices(text):
+    """-> (choices or None, error message)"""
+    try:
+        o = json.loads(text)
+    except ValueError:
+        return None, shorten(text, 200)
+    choices = (o.get("structured_output") or {}).get("choices") if isinstance(o, dict) else None
+    if not isinstance(choices, list) or o.get("is_error"):
+        return None, shorten((o.get("result") if isinstance(o, dict) else None) or "réponse sans choix", 200)
+    return [{"section": c.get("section") or "", "label": c.get("label") or "", "detail": c.get("detail") or "",
+             "launch": [(l["cwd"], l["prompt"]) for l in c.get("launch") or [] if isinstance(l.get("cwd"), str) and isinstance(l.get("prompt"), str)]}
+            for c in choices if isinstance(c, dict)], ""
+
+
+def parse_routines(text):
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return []
+    return [{"name": r["name"], "at": r.get("at") or "", "days": [d.lower() for d in r.get("days") or []],
+             "cwd": r.get("cwd") or "~", "prompt": r["prompt"], "ui": r.get("ui") or "", "allowed_tools": list(r.get("allowedTools") or []),
+             "model": r.get("model") or "", "effort": r.get("effort") or "", "permission_mode": r.get("permissionMode") or ""}
+            for r in data if isinstance(r, dict) and isinstance(r.get("name"), str) and isinstance(r.get("prompt"), str)] \
+        if isinstance(data, list) else []
+
+
+def load_routines():
+    try:
+        return parse_routines(ROUTINES_FILE.read_text())
+    except OSError:
+        return []
+
+
+def routine_due(r, now, last_run):
+    """Due once a day, from its time on: a machine started after the time still gets it that day."""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", r["at"])
+    if not m or last_run == now.strftime("%Y-%m-%d"):
+        return False
+    if r["days"] and now.strftime("%a").lower()[:3] not in r["days"]:
+        return False
+    return now.hour * 60 + now.minute >= int(m.group(1)) * 60 + int(m.group(2))
+
+
+def claude_script(cwd, prompt, flags=""):
+    return f"#!/bin/bash\ncd {shlex.quote(os.path.expanduser(cwd))} || exit 1\nclaude {shlex.quote(prompt)}{flags}\n"
 
 
 class Ledger:
@@ -670,6 +786,27 @@ def dump():
     print("linear:", "unavailable" if issues is None else f"{len(issues)} issues")
     for i in issues or []:
         print(f"   {i['id']} — {shorten(i['title'], 50)} [{i['branch']}]")
+    for r in load_routines():
+        print(f"routine: {r['name']} at {r['at'] or '-'} {r['days']} in {r['cwd']}: {shorten(r['prompt'], 60)}")
+    assert [(w["branch"], worktree_state_label(w["state"])) for w in parse_worktrees(
+        "/r\t/r-wt/a\tfeat/a\tkept: local changes\nnoise\n/r\t/x\t?\tmerged into origin/main\n")] == [
+        ("feat/a", "changements non commités"), ("?", "fusionnée")]
+    assert [r["ui"] for r in parse_routines(EXAMPLE_ROUTINES)] == ["", "choices"] and parse_routines("{") == [] and parse_routines('[{"name": 1}]') == []
+    morning = {"name": "m", "at": "08:00", "days": ["mon", "tue", "wed", "thu", "fri"], "cwd": "~/git", "prompt": "/morning-recap"}
+    friday, saturday = datetime(2026, 12, 4, 8, 30), datetime(2026, 12, 5, 9, 0)
+    assert routine_due(morning, friday, None) and routine_due(morning, friday, "2026-12-03")
+    assert not routine_due(morning, friday, "2026-12-04") and not routine_due(morning, datetime(2026, 12, 4, 7, 59), None)
+    assert not routine_due(morning, saturday, None) and routine_due({**morning, "days": []}, saturday, None)
+    assert not routine_due({**morning, "at": ""}, friday, None)
+    assert claude_script(morning["cwd"], morning["prompt"]) == f"#!/bin/bash\ncd {shlex.quote(os.path.expanduser('~/git'))} || exit 1\nclaude /morning-recap\n"
+    assert claude_script("/r", "x", model_flags({"model": "sonnet"})) == "#!/bin/bash\ncd /r || exit 1\nclaude x --model sonnet\n"
+    assert permission_flag({"permission_mode": "auto"}) == " --permission-mode auto" and permission_flag({}) == ""
+    assert choices_command({"cwd": "/r", "prompt": "it's", "allowed_tools": ["mcp__x"], "model": "haiku", "effort": "low"}) == (
+        "cd /r && claude -p " + shlex.quote("it's" + CHOICES_INSTRUCTION) + " --output-format json --json-schema "
+        + shlex.quote(CHOICES_SCHEMA) + " --allowedTools mcp__x --model haiku --effort low")
+    parsed, _ = parse_choices('{"is_error": false, "structured_output": {"choices": [{"section": "A", "label": "x", "launch": [{"cwd": "~", "prompt": "/s 1"}]}, {"section": "B", "label": "y", "launch": []}]}}')
+    assert [(c["section"], c["label"], c["launch"]) for c in parsed] == [("A", "x", [("~", "/s 1")]), ("B", "y", [])]
+    assert parse_choices('{"is_error": true, "result": "boom"}') == (None, "boom") and parse_choices("oops")[0] is None
     assert valid_branch("feat/x-1") and not valid_branch("-f") and not valid_branch("a b") and not valid_branch("a;b")
     assert issue_branch("jane/eng-1-add-x", "Add x", ["Feature"]) == "feat/eng-1-add-x"
     assert issue_branch("jane/eng-2-crash", "Crash", ["Bug"]) == "fix/eng-2-crash"
@@ -861,7 +998,7 @@ def run_gui():
 
         def build_menu(self, with_toggle):
             menu = Gtk.Menu()
-            arts_menu, skills_menu = Gtk.Menu(), Gtk.Menu()
+            arts_menu, skills_menu, routines_menu = Gtk.Menu(), Gtk.Menu(), Gtk.Menu()
             entries = [("Afficher / masquer", self.toggle_visible)] if with_toggle else []
             entries += [("Réduire / déplier", self.toggle_collapsed),
                         ("Rafraîchir les quotas", self.refresh_quota),
@@ -870,7 +1007,9 @@ def run_gui():
                         None,
                         ("Derniers artifacts", arts_menu),
                         ("Lancer un skill", skills_menu),
+                        ("Worktrees…", self.manage_worktrees),
                         ("Nettoyer les worktrees…", self.clean_worktrees),
+                        ("Routines", routines_menu),
                         None,
                         ("Quitter", lambda *_: Gtk.main_quit())]
             for entry in entries:
@@ -890,7 +1029,7 @@ def run_gui():
                 else:
                     item.connect("activate", entry[1])
                 menu.append(item)
-            self.extras.append((arts_menu, skills_menu))
+            self.extras.append((arts_menu, skills_menu, routines_menu))
             menu.show_all()
             return menu
 
@@ -901,7 +1040,7 @@ def run_gui():
             if (arts, skills) == self.extras_state:
                 return
             self.extras_state = (arts, skills)
-            for arts_menu, skills_menu in self.extras:
+            for arts_menu, skills_menu, _routines in self.extras:
                 for m in (arts_menu, skills_menu):
                     for child in m.get_children():
                         m.remove(child)
@@ -929,6 +1068,9 @@ def run_gui():
             self.artifacts = artifacts
             self.linear = issues
             self.fill_extras()
+            for _arts, _skills, routines_menu in self.extras:
+                self.fill_routines(routines_menu)
+            self.run_due_routines()
             return False
 
         def run_skill(self, skill):
@@ -983,6 +1125,147 @@ def run_gui():
             self.config["skill_repo"] = path
             self.save_config()
             self.run_in_terminal(skill_script(path, skill, all_args, b, do_push, use_worktree))
+
+        def fill_routines(self, menu):
+            for child in menu.get_children():
+                menu.remove(child)
+            routines = load_routines()
+            for r in routines:
+                when = r["at"] + (" " + ",".join(r["days"]) if r["days"] else "") if r["at"] else "à la demande"
+                item = Gtk.MenuItem(label=f"{r['name']}  ·  {when}")
+                item.connect("activate", lambda _i, r=r: self.start_routine(r))
+                menu.append(item)
+            if not routines:
+                item = Gtk.MenuItem(label="Aucune routine")
+                item.set_sensitive(False)
+                menu.append(item)
+            menu.append(Gtk.SeparatorMenuItem())
+            edit = Gtk.MenuItem(label="Modifier les routines…")
+            edit.connect("activate", self.edit_routines)
+            menu.append(edit)
+            menu.show_all()
+
+        def start_routine(self, r):
+            if r["ui"] != "choices":
+                self.run_in_terminal(claude_script(r["cwd"], r["prompt"], model_flags(r) + permission_flag(r)))
+                return
+
+            def work():
+                try:
+                    out = subprocess.run(["bash", "-lc", choices_command(r)], capture_output=True, text=True, stdin=subprocess.DEVNULL).stdout
+                    result = parse_choices(out)
+                except OSError as e:
+                    result = (None, str(e))
+                GLib.idle_add(self.choices_done, r["name"], *result, permission_flag(r))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def choices_done(self, title, choices, error, flags=""):
+            if choices is None:
+                self.show_message(Gtk.MessageType.ERROR, f"La routine {title} a échoué", error)
+                return False
+            dialog = Gtk.Dialog(title=title, transient_for=self.win)
+            box = dialog.get_content_area()
+            box.set_spacing(4)
+            box.set_border_width(12)
+            boxes = []
+            sections = list(dict.fromkeys(c["section"] for c in choices))
+            for section in sections:
+                header = Gtk.Label(xalign=0)
+                header.set_markup(f"<b>{GLib.markup_escape_text(section)}</b>")
+                box.add(header)
+                for c in (c for c in choices if c["section"] == section):
+                    text = shorten(c["label"], 80) + (f"   ({shorten(c['detail'], 60)})" if c["detail"] else "")
+                    check = Gtk.CheckButton(label=text)
+                    check.set_sensitive(bool(c["launch"]))
+                    check.set_tooltip_text("\n".join(f"{cwd} : {prompt}" for cwd, prompt in c["launch"]) or "Rien à lancer")
+                    if c["launch"]:
+                        boxes.append((check, c))
+                    box.add(check)
+            if not choices:
+                box.add(Gtk.Label(label="Rien à proposer.", xalign=0))
+            dialog.add_button("Fermer", Gtk.ResponseType.CANCEL)
+            if boxes:
+                dialog.add_button("Lancer la sélection", Gtk.ResponseType.OK)
+            dialog.show_all()
+            ok = dialog.run() == Gtk.ResponseType.OK
+            chosen = [c for check, c in boxes if check.get_active()]
+            dialog.destroy()
+            if ok:
+                for c in chosen:
+                    for cwd, prompt in c["launch"]:
+                        self.run_in_terminal(claude_script(cwd, prompt, flags))
+            return False
+
+        def edit_routines(self, *_):
+            if not ROUTINES_FILE.exists():
+                ROUTINES_FILE.parent.mkdir(parents=True, exist_ok=True)
+                ROUTINES_FILE.write_text(EXAMPLE_ROUTINES)
+            subprocess.Popen(["xdg-open", str(ROUTINES_FILE)])
+
+        def run_due_routines(self):
+            now = datetime.now()
+            runs = self.config.setdefault("routine_runs", {})
+            due = [r for r in load_routines() if routine_due(r, now, runs.get(r["name"]))]
+            for r in due:
+                runs[r["name"]] = now.strftime("%Y-%m-%d")
+                self.start_routine(r)
+            if due:
+                self.save_config()
+
+        def manage_worktrees(self, *_):
+            tool = Path(__file__).resolve().parent.parent / "clean-worktrees.sh"
+            repos = sorted(set(recent_projects() + [r for r in [self.config.get("skill_repo")] if r]))
+
+            def work():
+                out = subprocess.run(["bash", str(tool), "--list", *repos], capture_output=True, text=True).stdout
+                GLib.idle_add(self.show_worktrees, parse_worktrees(out))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_worktrees(self, worktrees):
+            dialog = Gtk.Dialog(title="Worktrees", transient_for=self.win)
+            box = dialog.get_content_area()
+            box.set_spacing(4)
+            box.set_border_width(12)
+            box.add(Gtk.Label(label="Cochez ceux à supprimer (survolez-en un pour voir son dossier). Les branches sont gardées.", xalign=0))
+            checks = []
+            for w in worktrees:
+                check = Gtk.CheckButton(label=f"{os.path.basename(w['repo'])} · {w['branch']}  —  {worktree_state_label(w['state'])}")
+                check.set_tooltip_text(w["dir"])
+                checks.append((check, w))
+                box.add(check)
+            if not worktrees:
+                box.add(Gtk.Label(label="Aucun worktree dans vos dépôts récents.", xalign=0))
+            dialog.add_button("Fermer", Gtk.ResponseType.CANCEL)
+            if worktrees:
+                dialog.add_button("Supprimer la sélection", Gtk.ResponseType.OK)
+            dialog.show_all()
+            ok = dialog.run() == Gtk.ResponseType.OK
+            chosen = [w for check, w in checks if check.get_active()]
+            dialog.destroy()
+            if not ok or not chosen:
+                return False
+            dirty = [w for w in chosen if w["state"] == "kept: local changes"]
+            if dirty:
+                confirm = Gtk.MessageDialog(transient_for=self.win, message_type=Gtk.MessageType.WARNING,
+                                            buttons=Gtk.ButtonsType.OK_CANCEL, text="Supprimer des changements non commités ?")
+                confirm.format_secondary_text("\n".join(f"• {w['branch']} — {w['dir']}" for w in dirty)
+                                              + "\n\nLeurs changements non commités seront perdus.")
+                answer = confirm.run()
+                confirm.destroy()
+                if answer != Gtk.ResponseType.OK:
+                    return False
+            failed = []
+            for w in chosen:
+                force = ["--force"] if w["state"] == "kept: local changes" else []
+                r = subprocess.run(["git", "-C", w["repo"], "worktree", "remove", *force, w["dir"]], capture_output=True, text=True)
+                if r.returncode:
+                    failed.append(f"{w['branch']} : {shorten(r.stderr, 120)}")
+                subprocess.run(["git", "-C", w["repo"], "worktree", "prune"], capture_output=True)
+            if failed:
+                self.show_message(Gtk.MessageType.ERROR, "Certains worktrees n'ont pas été supprimés", "\n".join(failed))
+            return False
 
         def clean_worktrees(self, *_):
             tool = Path(__file__).resolve().parent.parent / "clean-worktrees.sh"

@@ -104,6 +104,10 @@ The same menu opens from the `⋯` button in the panel header. It also has:
   "Worktree séparé" ticked (the default), the branch is checked out in its own folder,
   `<repo>-worktrees/<branch>`, so your working copy and the sessions running in it are untouched;
   running the same branch again reuses that folder.
+- **Worktrees…**: lists every worktree of your recent repos (the ones made here and any other),
+  with its branch and its state: merged, not merged, or with uncommitted changes. Tick the ones to
+  delete and click **Supprimer la sélection**; one with uncommitted changes asks again before its
+  changes are lost. Branches are kept. `./clean-worktrees.sh --list <repo>...` prints the same list.
 - **Nettoyer les worktrees…**: opens a terminal that lists the worktrees of your recent repos and
   removes, after a y/N confirmation, those whose branch is merged (its remote branch is deleted, or
   it is pushed and contained in the default branch). Worktrees with local changes and branches
@@ -152,12 +156,69 @@ security delete-generic-password -s work-overlay-linear
 
 The key is only sent to `https://api.linear.app/graphql`.
 
-Other behaviours:
+### Routines
 
-- **Click a session** to bring its app to the front. VS Code opens the window of the session's
-  folder; Terminal and other apps are raised, not the exact tab.
-- **Quota notifications**: a notification with a sound when a quota crosses 80 %, then 95 %. macOS
-  shows them under "Script Editor"; allow its notifications in System Settings if none appear.
+A routine is a prompt that Claude Code runs for you, at a set time or when you click it: a morning
+summary, a branch cleanup, a weekly review. What it does is yours to write; the overlay only starts
+it. Claude uses your own connectors (Linear, Slack…), skills and repos.
+
+Your routines live in `~/.config/work-overlay/routines.json`. Menu → **Routines** lists them:
+click one to run it now. **Modifier les routines…** opens the file, creating it with these two
+examples the first time:
+
+```json
+[
+  {
+    "name": "Point du matin",
+    "at": "09:00",
+    "days": ["mon", "tue", "wed", "thu", "fri"],
+    "cwd": "~",
+    "prompt": "Résume ce que j'ai fait hier dans mes dépôts git (commits, branches, changements non commités) et dis-moi ce qui reste en cours."
+  },
+  {
+    "name": "Branches à nettoyer",
+    "cwd": "~",
+    "ui": "choices",
+    "model": "haiku",
+    "effort": "low",
+    "prompt": "Dans mes dépôts git, trouve les branches locales déjà fusionnées. Pour chacune, propose la commande git qui la supprime."
+  }
+]
+```
+
+- `name`: shown in the menu.
+- `prompt`: what Claude runs, plain text or a skill (`/my-skill`).
+- `cwd`: the folder Claude starts in.
+- `at`: once a day from that time on. If your Mac is off or asleep at 9:00, the routine starts the
+  first time the overlay runs after it, that same day. Without `at` (like the second example), the
+  routine only runs when you click it.
+- `days`: optional, `mon` … `sun`; every day when left out.
+- `ui`: how the routine shows up. By default it opens in a terminal like any Claude session, and
+  can ask you questions there. With `"choices"`, Claude works in the background (about 30 s) and
+  the overlay shows what it proposes in a window with checkboxes, grouped by section: tick what you
+  want, click **Lancer la sélection**, and each ticked item opens its own Claude session. Hover a
+  checkbox to see the command it runs. With iTerm2 installed, the sessions open as tabs of one
+  iTerm window (macOS asks once to let the overlay control iTerm); otherwise each opens its own
+  Terminal window. On Linux, each opens its own terminal window.
+- `model` and `effort`: optional, passed to Claude (`"haiku"`, `"sonnet"`…; `"low"` … `"max"`).
+  Without them the routine uses your default model. A routine that only gathers and sorts
+  information rarely needs more than `"haiku"` with `"low"` effort: about 25 times cheaper, and
+  for a Linear recap it gave the same result.
+- `permissionMode`: optional, the permission mode of the Claude sessions the routine opens (the
+  routine itself in a terminal, or the items you tick in its window), e.g. `"auto"` so they run
+  without stopping at each permission prompt.
+- `allowedTools`: for a `choices` routine only. Claude can't ask for permissions in the
+  background, so list the tools it may use, e.g. `["mcp__claude_ai_Linear"]` for every Linear tool,
+  or `["Bash(git log:*)"]` for one command. Reading files needs nothing.
+
+Each run costs what a Claude session on that model costs: a few cents on Haiku, closer to a dollar
+on the largest models.
+
+For anything longer than a line, write the routine as a personal skill in
+`~/.claude/skills/<name>/SKILL.md` and use `/<name>` as its prompt. A choices routine that reads
+your Linear issues and proposes a review, a test or a prep for each, for example, is a skill
+describing your statuses, your repos and the skills to run. Each person writes their own, and
+nothing in the overlay changes.
 
 ## Linux
 
@@ -198,6 +259,8 @@ artifacts** and **Lancer un skill**, which work as on macOS (see above), with th
   `"terminal": "wezterm start --"`;
 - the Linear key goes in the same file, `"linear_api_key": "lin_api_…"`, or in the
   `LINEAR_API_KEY` environment variable.
+- routines are read from the same `~/.config/work-overlay/routines.json`, and the menu's
+  **Routines** list refreshes within a minute of an edit.
 
 **Top bar**: when the AppIndicator library is installed, an icon shows the quotas next to it
 (`10% · 69%`) and holds the same menu, plus show/hide. Ubuntu shows it out of the box; on stock GNOME,

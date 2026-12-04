@@ -578,6 +578,173 @@ func validBranch(_ b: String) -> Bool {
     !b.hasPrefix("-") && b.range(of: "^[A-Za-z0-9._/-]+$", options: .regularExpression) != nil
 }
 
+let routinesFile = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/work-overlay/routines.json")
+
+let exampleRoutines = """
+[
+  {
+    "name": "Point du matin",
+    "at": "09:00",
+    "days": ["mon", "tue", "wed", "thu", "fri"],
+    "cwd": "~",
+    "prompt": "Résume ce que j'ai fait hier dans mes dépôts git (commits, branches, changements non commités) et dis-moi ce qui reste en cours."
+  },
+  {
+    "name": "Branches à nettoyer",
+    "cwd": "~",
+    "ui": "choices",
+    "model": "haiku",
+    "effort": "low",
+    "prompt": "Dans mes dépôts git, trouve les branches locales déjà fusionnées. Pour chacune, propose la commande git qui la supprime."
+  }
+]
+
+"""
+
+let choicesInstruction = """
+
+
+Run without asking anything and change nothing. Return what you would propose as `choices`: \
+`section` is a short heading that groups choices, `label` one line naming the item, `detail` an \
+optional short note, and `launch` the Claude sessions to open if the user picks it, each with the \
+folder (`cwd`) and the prompt to run there (a skill such as `/name args`, or plain text). An item \
+with nothing to run has an empty `launch`.
+"""
+
+let choicesSchema = #"{"type":"object","properties":{"choices":{"type":"array","items":{"type":"object","properties":{"section":{"type":"string"},"label":{"type":"string"},"detail":{"type":"string"},"launch":{"type":"array","items":{"type":"object","properties":{"cwd":{"type":"string"},"prompt":{"type":"string"}},"required":["cwd","prompt"]}}},"required":["section","label","launch"]}}},"required":["choices"]}"#
+
+struct Choice {
+    let section: String
+    let label: String
+    let detail: String
+    let launch: [(cwd: String, prompt: String)]
+}
+
+func parseChoices(_ data: Data) -> (choices: [Choice]?, error: String) {
+    guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return (nil, shorten(String(decoding: data, as: UTF8.self), 200))
+    }
+    guard (o["is_error"] as? Bool) != true,
+          let list = (o["structured_output"] as? [String: Any])?["choices"] as? [[String: Any]] else {
+        return (nil, shorten(o["result"] as? String ?? "réponse sans choix", 200))
+    }
+    return (list.map { c in
+        Choice(section: c["section"] as? String ?? "", label: c["label"] as? String ?? "", detail: c["detail"] as? String ?? "",
+               launch: (c["launch"] as? [[String: Any]] ?? []).compactMap { l in
+                   guard let cwd = l["cwd"] as? String, let prompt = l["prompt"] as? String else { return nil }
+                   return (cwd, prompt)
+               })
+    }, "")
+}
+
+struct Routine {
+    let name: String
+    let at: String
+    let days: [String]
+    let cwd: String
+    let prompt: String
+    var ui = ""
+    var allowedTools: [String] = []
+    var model = ""
+    var effort = ""
+    var permissionMode = ""
+}
+
+func parseRoutines(_ data: Data) -> [Routine] {
+    guard let list = try? JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return [] }
+    return list.compactMap { r in
+        guard let name = r["name"] as? String, let prompt = r["prompt"] as? String else { return nil }
+        return Routine(name: name, at: r["at"] as? String ?? "", days: (r["days"] as? [String] ?? []).map { $0.lowercased() },
+                       cwd: r["cwd"] as? String ?? "~", prompt: prompt,
+                       ui: r["ui"] as? String ?? "", allowedTools: r["allowedTools"] as? [String] ?? [],
+                       model: r["model"] as? String ?? "", effort: r["effort"] as? String ?? "",
+                       permissionMode: r["permissionMode"] as? String ?? "")
+    }
+}
+
+func loadRoutines() -> [Routine] {
+    (try? Data(contentsOf: routinesFile)).map(parseRoutines) ?? []
+}
+
+func dayKey(_ d: Date) -> String {
+    ISO8601DateFormatter.string(from: d, timeZone: .current, formatOptions: [.withFullDate])
+}
+
+// Due once a day, from its time on: a Mac opened after the time still gets it that day.
+func routineDue(_ r: Routine, now: Date, lastRun: String?) -> Bool {
+    let parts = r.at.split(separator: ":").compactMap { Int($0) }
+    guard parts.count == 2, lastRun != dayKey(now) else { return false }
+    let c = Calendar(identifier: .gregorian).dateComponents(in: .current, from: now)
+    let day = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"][(c.weekday ?? 1) - 1]
+    guard r.days.isEmpty || r.days.contains(day) else { return false }
+    return (c.hour ?? 0) * 60 + (c.minute ?? 0) >= parts[0] * 60 + parts[1]
+}
+
+func expandHome(_ path: String) -> String {
+    path.hasPrefix("~") ? NSHomeDirectory() + path.dropFirst() : path
+}
+
+func claudeScript(cwd: String, prompt: String, model: String = "", effort: String = "", permissionMode: String = "") -> String {
+    "#!/bin/zsh\ncd \(shq(expandHome(cwd))) || exit 1\nclaude \(shq(prompt))"
+        + (model.isEmpty ? "" : " --model \(shq(model))") + (effort.isEmpty ? "" : " --effort \(shq(effort))")
+        + (permissionMode.isEmpty ? "" : " --permission-mode \(shq(permissionMode))") + "\n"
+}
+
+func appleScriptString(_ s: String) -> String {
+    "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
+}
+
+// One iTerm window, one tab per script.
+func itermTabsScript(_ files: [String]) -> String {
+    var lines = ["tell application \"iTerm\"", "activate"]
+    for (i, f) in files.enumerated() {
+        lines.append(i == 0 ? "set w to (create window with default profile)" : "tell w to create tab with default profile")
+        lines.append("tell current session of w to write text \(appleScriptString(shq(f)))")
+    }
+    return (lines + ["end tell"]).joined(separator: "\n")
+}
+
+// Run in a login shell so `claude` is on the PATH, as in a terminal.
+func choicesCommand(_ r: Routine) -> String {
+    "cd \(shq(expandHome(r.cwd))) && claude -p \(shq(r.prompt + choicesInstruction)) --output-format json --json-schema \(shq(choicesSchema))"
+        + (r.allowedTools.isEmpty ? "" : " --allowedTools " + r.allowedTools.map(shq).joined(separator: " "))
+        + (r.model.isEmpty ? "" : " --model \(shq(r.model))") + (r.effort.isEmpty ? "" : " --effort \(shq(r.effort))")
+}
+
+struct Worktree {
+    let repo: String
+    let dir: String
+    let branch: String
+    let state: String
+}
+
+func parseWorktrees(_ text: String) -> [Worktree] {
+    text.split(separator: "\n").compactMap { line in
+        let f = line.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+        return f.count == 4 ? Worktree(repo: f[0], dir: f[1], branch: f[2], state: f[3]) : nil
+    }
+}
+
+func worktreeStateLabel(_ state: String) -> String {
+    if state.hasPrefix("merged") { return "fusionnée" }
+    if state == "kept: local changes" { return "changements non commités" }
+    if state == "kept: detached HEAD" { return "HEAD détachée" }
+    return "non fusionnée"
+}
+
+func run(_ tool: String, _ args: [String]) -> (ok: Bool, out: String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: tool)
+    p.arguments = args
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    guard (try? p.run()) != nil else { return (false, "") }
+    let data = pipe.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return (p.terminationStatus == 0, String(decoding: data, as: UTF8.self))
+}
+
 func skillScript(repo: String, skill: String, args: String, branch: String, push: Bool, worktree: Bool) -> String {
     var lines = ["#!/bin/zsh", "cd \(shq(repo)) || exit 1"]
     if !branch.isEmpty && worktree {
@@ -833,6 +1000,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var artifacts: [Artifact] = []
     let artifactsMenu = NSMenu()
     let skillsMenu = NSMenu()
+    let routinesMenu = NSMenu()
     var linearIssues: [LinearIssue]?
     var quotaLevels: [String: Int]?
     var nextExtras = Date.distantPast
@@ -901,10 +1069,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         loginItem = menu.addItem(withTitle: "Lancer au démarrage", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(.separator())
-        for (title, sub) in [("Derniers artifacts", artifactsMenu), ("Lancer un skill", skillsMenu)] {
+        for (title, sub) in [("Derniers artifacts", artifactsMenu), ("Lancer un skill", skillsMenu), ("Routines", routinesMenu)] {
             sub.delegate = self
             menu.addItem(withTitle: title, action: nil, keyEquivalent: "").submenu = sub
         }
+        menu.addItem(withTitle: "Worktrees…", action: #selector(manageWorktrees), keyEquivalent: "")
         menu.addItem(withTitle: "Nettoyer les worktrees…", action: #selector(cleanWorktrees), keyEquivalent: "")
         menu.addItem(.separator())
         menu.addItem(withTitle: "Quitter", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -923,6 +1092,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
+        if menu === routinesMenu {
+            for (i, r) in loadRoutines().enumerated() {
+                let when = r.at.isEmpty ? "à la demande" : r.at + (r.days.isEmpty ? "" : " " + r.days.joined(separator: ","))
+                let item = menu.addItem(withTitle: "\(r.name)  ·  \(when)", action: #selector(runRoutine(_:)), keyEquivalent: "")
+                item.tag = i
+            }
+            if menu.items.isEmpty { menu.addItem(withTitle: "Aucune routine", action: nil, keyEquivalent: "") }
+            menu.addItem(.separator())
+            menu.addItem(withTitle: "Modifier les routines…", action: #selector(editRoutines), keyEquivalent: "")
+            return
+        }
         if menu === artifactsMenu {
             let now = Date()
             for a in artifacts {
@@ -1007,10 +1187,180 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func runInTerminal(_ script: String) {
-        let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("work-overlay-\(UUID().uuidString.prefix(8)).command")
-        guard (try? script.write(to: file, atomically: true, encoding: .utf8)) != nil else { return }
-        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
-        NSWorkspace.shared.open(file)
+        runInTerminals([script])
+    }
+
+    // ponytail: iTerm when installed (tabs through AppleScript, asks once for permission), else one
+    // Terminal window per script; Terminal tabs would need Accessibility access.
+    func runInTerminals(_ scripts: [String]) {
+        let files: [URL] = scripts.compactMap { script in
+            let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("work-overlay-\(UUID().uuidString.prefix(8)).command")
+            guard (try? script.write(to: file, atomically: true, encoding: .utf8)) != nil else { return nil }
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
+            return file
+        }
+        guard !files.isEmpty else { return }
+        if NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.googlecode.iterm2") != nil {
+            var error: NSDictionary?
+            NSAppleScript(source: itermTabsScript(files.map(\.path)))?.executeAndReturnError(&error)
+            if error == nil { return }
+        }
+        files.forEach { NSWorkspace.shared.open($0) }
+    }
+
+    @objc func runRoutine(_ sender: NSMenuItem) {
+        let routines = loadRoutines()
+        if routines.indices.contains(sender.tag) { startRoutine(routines[sender.tag]) }
+    }
+
+    func startRoutine(_ r: Routine) {
+        guard r.ui == "choices" else {
+            runInTerminal(claudeScript(cwd: r.cwd, prompt: r.prompt, model: r.model, effort: r.effort, permissionMode: r.permissionMode))
+            return
+        }
+        notify("Routine : \(r.name)", "Claude prépare les choix…")
+        DispatchQueue.global().async {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+            p.arguments = ["-lc", choicesCommand(r)]
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = Pipe()
+            p.standardInput = FileHandle.nullDevice
+            let result: (choices: [Choice]?, error: String) = (try? p.run()) != nil
+                ? parseChoices(pipe.fileHandleForReading.readDataToEndOfFile()) : (nil, "claude introuvable")
+            p.waitUntilExit()
+            DispatchQueue.main.async {
+                guard let choices = result.choices else {
+                    notify("Routine : \(r.name) a échoué", result.error)
+                    return
+                }
+                self.showChoices(r.name, choices, permissionMode: r.permissionMode)
+            }
+        }
+    }
+
+    func showChoices(_ title: String, _ choices: [Choice], permissionMode: String) {
+        var boxes: [(NSButton, Choice)] = []
+        var views: [NSView] = []
+        var sections: [String] = []
+        for c in choices where !sections.contains(c.section) { sections.append(c.section) }
+        for section in sections {
+            let header = NSTextField(labelWithString: section)
+            header.font = .boldSystemFont(ofSize: 12)
+            views.append(header)
+            for c in choices where c.section == section {
+                let text = shorten(c.label, 80) + (c.detail.isEmpty ? "" : "   (\(shorten(c.detail, 60)))")
+                let box = NSButton(checkboxWithTitle: text, target: nil, action: nil)
+                box.isEnabled = !c.launch.isEmpty
+                box.toolTip = c.launch.isEmpty ? "Rien à lancer" : c.launch.map { "\($0.cwd) : \($0.prompt)" }.joined(separator: "\n")
+                if box.isEnabled { boxes.append((box, c)) }
+                views.append(box)
+            }
+        }
+        if views.isEmpty { views.append(NSTextField(labelWithString: "Rien à proposer.")) }
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.layoutSubtreeIfNeeded()
+        stack.frame = NSRect(origin: .zero, size: stack.fittingSize)
+
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = "Cochez ce que Claude doit lancer : chaque choix s'ouvre dans le Terminal (survolez-le pour voir la commande)."
+        alert.accessoryView = stack
+        alert.addButton(withTitle: boxes.isEmpty ? "Fermer" : "Lancer la sélection")
+        if !boxes.isEmpty { alert.addButton(withTitle: "Fermer") }
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        runInTerminals(boxes.filter { $0.0.state == .on }.flatMap { $0.1.launch }.map {
+            claudeScript(cwd: $0.cwd, prompt: $0.prompt, permissionMode: permissionMode)
+        })
+    }
+
+    @objc func editRoutines() {
+        if !FileManager.default.fileExists(atPath: routinesFile.path) {
+            try? FileManager.default.createDirectory(at: routinesFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try? exampleRoutines.write(to: routinesFile, atomically: true, encoding: .utf8)
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        p.arguments = ["-t", routinesFile.path]
+        try? p.run()
+    }
+
+    func runDueRoutines(_ now: Date) {
+        var runs = UserDefaults.standard.dictionary(forKey: "routineRuns") as? [String: String] ?? [:]
+        for r in loadRoutines() where routineDue(r, now: now, lastRun: runs[r.name]) {
+            runs[r.name] = dayKey(now)
+            startRoutine(r)
+        }
+        UserDefaults.standard.set(runs, forKey: "routineRuns")
+    }
+
+    @objc func manageWorktrees() {
+        guard let tool = Bundle.main.path(forResource: "clean-worktrees", ofType: "sh") else { return }
+        let repos = Set(recentProjects() + [UserDefaults.standard.string(forKey: "skillRepo")].compactMap { $0 }).sorted()
+        DispatchQueue.global().async {
+            let list = parseWorktrees(run("/bin/bash", [tool, "--list"] + repos).out)
+            DispatchQueue.main.async { self.showWorktrees(list) }
+        }
+    }
+
+    func showWorktrees(_ list: [Worktree]) {
+        var boxes: [(NSButton, Worktree)] = []
+        for w in list {
+            let box = NSButton(checkboxWithTitle: "\((w.repo as NSString).lastPathComponent) · \(w.branch)  —  \(worktreeStateLabel(w.state))",
+                               target: nil, action: nil)
+            box.toolTip = w.dir
+            boxes.append((box, w))
+        }
+        let views: [NSView] = boxes.isEmpty ? [NSTextField(labelWithString: "Aucun worktree dans vos dépôts récents.")] : boxes.map(\.0)
+        let stack = NSStackView(views: views)
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.layoutSubtreeIfNeeded()
+        stack.frame = NSRect(origin: .zero, size: stack.fittingSize)
+
+        let alert = NSAlert()
+        alert.messageText = "Worktrees"
+        alert.informativeText = "Cochez ceux à supprimer (survolez-en un pour voir son dossier). Les branches sont gardées."
+        alert.accessoryView = stack
+        alert.addButton(withTitle: boxes.isEmpty ? "Fermer" : "Supprimer la sélection")
+        if !boxes.isEmpty { alert.addButton(withTitle: "Fermer") }
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let chosen = boxes.filter { $0.0.state == .on }.map(\.1)
+        let dirty = chosen.filter { $0.state == "kept: local changes" }
+        if !dirty.isEmpty {
+            let confirm = NSAlert()
+            confirm.alertStyle = .warning
+            confirm.messageText = "Supprimer des changements non commités ?"
+            confirm.informativeText = dirty.map { "• \($0.branch) — \($0.dir)" }.joined(separator: "\n")
+                + "\n\nLeurs changements non commités seront perdus."
+            confirm.addButton(withTitle: "Supprimer quand même")
+            confirm.addButton(withTitle: "Annuler")
+            guard confirm.runModal() == .alertFirstButtonReturn else { return }
+        }
+        DispatchQueue.global().async {
+            var failed: [String] = []
+            for w in chosen {
+                let force = w.state == "kept: local changes" ? ["--force"] : []
+                let r = run("/usr/bin/git", ["-C", w.repo, "worktree", "remove"] + force + [w.dir])
+                if !r.ok { failed.append("\(w.branch) : \(shorten(r.out, 120))") }
+                _ = run("/usr/bin/git", ["-C", w.repo, "worktree", "prune"])
+            }
+            DispatchQueue.main.async {
+                if failed.isEmpty {
+                    if !chosen.isEmpty { notify("Worktrees", "\(chosen.count) supprimé(s)") }
+                } else {
+                    let a = NSAlert()
+                    a.messageText = "Certains worktrees n'ont pas été supprimés"
+                    a.informativeText = failed.joined(separator: "\n")
+                    a.runModal()
+                }
+            }
+        }
     }
 
     @objc func cleanWorktrees() {
@@ -1185,10 +1535,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let now = Date()
         if now >= nextExtras {
             nextExtras = now.addingTimeInterval(60)
+            runDueRoutines(now)
             queue.async {
                 let found = self.artifactScanner.scan()
                 DispatchQueue.main.async { self.artifacts = found }
-                fetchLinearIssues { issues in DispatchQueue.main.async { self.linearIssues = issues } }
+                fetchLinearIssues { issues in
+                    DispatchQueue.main.async {
+                        self.linearIssues = issues
+                    }
+                }
             }
         }
         if now >= nextQuota {
@@ -1250,6 +1605,36 @@ if CommandLine.arguments.contains("--dump") {
     sem.wait()
     precondition(quotaLevel(79.9) == 0 && quotaLevel(80) == 80 && quotaLevel(96) == 95)
     if CommandLine.arguments.contains("--notify") { notify("Quota Claude : test \"x\"", "80 % utilisés"); sleep(1) }
+    for r in loadRoutines() { print("routine: \(r.name) at \(r.at.isEmpty ? "-" : r.at) \(r.days) in \(r.cwd): \(shorten(r.prompt, 60))") }
+    precondition(parseWorktrees("/r\t/r-wt/a\tfeat/a\tkept: local changes\nnoise\n/r\t/x\t?\tmerged into origin/main\n").map { "\($0.branch)|\(worktreeStateLabel($0.state))" }
+        == ["feat/a|changements non commités", "?|fusionnée"])
+    precondition(parseRoutines(Data(exampleRoutines.utf8)).map(\.ui) == ["", "choices"])
+    let fmt = DateFormatter()
+    fmt.dateFormat = "yyyy-MM-dd HH:mm"
+    let friday = fmt.date(from: "2026-12-04 08:30")!, fridayEarly = fmt.date(from: "2026-12-04 07:59")!, saturday = fmt.date(from: "2026-12-05 09:00")!
+    let morning = Routine(name: "m", at: "08:00", days: ["mon", "tue", "wed", "thu", "fri"], cwd: "~/git", prompt: "/morning-recap")
+    precondition(routineDue(morning, now: friday, lastRun: nil) && routineDue(morning, now: friday, lastRun: "2026-12-03"))
+    precondition(!routineDue(morning, now: friday, lastRun: "2026-12-04") && !routineDue(morning, now: fridayEarly, lastRun: nil))
+    precondition(!routineDue(morning, now: saturday, lastRun: nil))
+    precondition(routineDue(Routine(name: "e", at: "08:00", days: [], cwd: "~", prompt: "x"), now: saturday, lastRun: nil))
+    precondition(!routineDue(Routine(name: "manual", at: "", days: [], cwd: "~", prompt: "x"), now: friday, lastRun: nil))
+    precondition(claudeScript(cwd: morning.cwd, prompt: morning.prompt) == "#!/bin/zsh\ncd '\(NSHomeDirectory())/git' || exit 1\nclaude '/morning-recap'\n")
+    precondition(choicesCommand(Routine(name: "c", at: "", days: [], cwd: "/r", prompt: "it's", ui: "choices", allowedTools: ["mcp__x"], model: "haiku", effort: "low"))
+        == "cd '/r' && claude -p 'it'\\''s\(choicesInstruction.replacingOccurrences(of: "'", with: "'\\''"))' --output-format json --json-schema \(shq(choicesSchema)) --allowedTools 'mcp__x' --model 'haiku' --effort 'low'")
+    precondition(claudeScript(cwd: "/r", prompt: "x", model: "sonnet") == "#!/bin/zsh\ncd '/r' || exit 1\nclaude 'x' --model 'sonnet'\n")
+    precondition(claudeScript(cwd: "/r", prompt: "x", permissionMode: "auto") == "#!/bin/zsh\ncd '/r' || exit 1\nclaude 'x' --permission-mode 'auto'\n")
+    precondition(itermTabsScript(["/t/a.command", "/t/b\"c.command"]) == """
+        tell application "iTerm"
+        activate
+        set w to (create window with default profile)
+        tell current session of w to write text "'/t/a.command'"
+        tell w to create tab with default profile
+        tell current session of w to write text "'/t/b\\"c.command'"
+        end tell
+        """)
+    let parsed = parseChoices(Data(#"{"is_error":false,"structured_output":{"choices":[{"section":"A","label":"x","launch":[{"cwd":"~","prompt":"/s 1"}]},{"section":"B","label":"y","launch":[]}]}}"#.utf8))
+    precondition(parsed.choices?.map { "\($0.section)|\($0.label)|\($0.launch.map(\.prompt))" } == ["A|x|[\"/s 1\"]", "B|y|[]"])
+    precondition(parseChoices(Data(#"{"is_error":true,"result":"boom"}"#.utf8)).error == "boom" && parseChoices(Data("oops".utf8)).choices == nil)
     precondition(issueBranch(linearBranch: "jane/eng-1-add-x", title: "Add x", labels: ["Feature"]) == "feat/eng-1-add-x")
     precondition(issueBranch(linearBranch: "jane/eng-2-crash", title: "Crash", labels: ["Bug"]) == "fix/eng-2-crash")
     precondition(issueBranch(linearBranch: "eng-3-prefix", title: "Fix the prefix", labels: []) == "fix/eng-3-prefix")
