@@ -436,7 +436,17 @@ def run_gui():
             from gi.repository import GtkLayerShell as layer_shell
         except (ValueError, ImportError):
             layer_shell = None
+    app_indicator = None
+    for name in ("AyatanaAppIndicator3", "AppIndicator3"):
+        try:
+            gi.require_version(name, "0.1")
+            app_indicator = getattr(__import__("gi.repository", fromlist=[name]), name)
+            break
+        except (ValueError, ImportError, AttributeError):
+            continue
     from gi.repository import Gdk, GLib, Gtk
+
+    icon_path = Path(__file__).resolve().parent.parent / "macos" / "icon" / "icon.png"
 
     class Overlay:
         def __init__(self):
@@ -500,17 +510,22 @@ def run_gui():
             self.root.set_size_request(360, -1)
             events.add(self.root)
 
-            self.menu = Gtk.Menu()
-            for label, cb in (("Réduire / déplier", self.toggle_collapsed),
-                              ("Rafraîchir les quotas", self.refresh_quota),
-                              ("Mettre à jour depuis GitHub", self.update_from_github),
-                              ("Quitter", lambda *_: Gtk.main_quit())):
-                item = Gtk.MenuItem(label=label)
-                item.connect("activate", cb)
-                self.menu.append(item)
-            self.menu.show_all()
+            self.menu = self.build_menu(with_toggle=False)
 
-            self.win.show_all()
+            self.indicator = None
+            if app_indicator:
+                self.indicator = app_indicator.Indicator.new(
+                    "claude-overlay",
+                    str(icon_path) if icon_path.exists() else "starred-symbolic",
+                    app_indicator.IndicatorCategory.APPLICATION_STATUS,
+                )
+                self.indicator.set_status(app_indicator.IndicatorStatus.ACTIVE)
+                self.indicator.set_title("Claude overlay")
+                self.indicator.set_menu(self.build_menu(with_toggle=True))
+            self.update_indicator()
+
+            if not (self.indicator and self.config.get("hidden")):
+                self.win.show_all()
             self.tick()
             self.update_from_github(silent=True)
             GLib.timeout_add(1500, self.tick)
@@ -542,6 +557,42 @@ def run_gui():
                 self.win.begin_move_drag(event.button, int(event.x_root), int(event.y_root), event.time)
                 return True
             return False
+
+        def build_menu(self, with_toggle):
+            menu = Gtk.Menu()
+            entries = [("Afficher / masquer", self.toggle_visible)] if with_toggle else []
+            entries += [("Réduire / déplier", self.toggle_collapsed),
+                        ("Rafraîchir les quotas", self.refresh_quota),
+                        ("Mettre à jour depuis GitHub", self.update_from_github),
+                        None,
+                        ("Quitter", lambda *_: Gtk.main_quit())]
+            for entry in entries:
+                if entry is None:
+                    menu.append(Gtk.SeparatorMenuItem())
+                    continue
+                item = Gtk.MenuItem(label=entry[0])
+                item.connect("activate", entry[1])
+                menu.append(item)
+            menu.show_all()
+            return menu
+
+        def toggle_visible(self, *_):
+            if self.win.get_visible():
+                self.win.hide()
+            else:
+                self.win.show_all()
+                self.render()
+            self.config["hidden"] = not self.win.get_visible()
+            self.save_config()
+
+        def update_indicator(self):
+            if not self.indicator:
+                return
+            shown = [q for q in self.quota_rows if q["id"] in ("five_hour", "seven_day")]
+            text = " · ".join(f"{q['pct']:.0f}%" for q in shown) or "–"
+            self.indicator.set_label(text, "100% · 100%")
+            details = [f"{q['label']} : {q['pct']:.0f} % {fmt_reset(q['resets_at'], time.time())}" for q in self.quota_rows]
+            self.indicator.set_title("\n".join(details) or "Claude overlay")
 
         def toggle_collapsed(self, *_):
             self.config["collapsed"] = not self.config.get("collapsed", False)
@@ -614,6 +665,7 @@ def run_gui():
                 self.quota_backoff = min(max(self.quota_backoff * 2, QUOTA_INTERVAL), 900)
                 self.next_quota = now + max(retry_after or 0, self.quota_backoff)
             self.quota_error = err
+            self.update_indicator()
             self.render()
             return False
 

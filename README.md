@@ -37,11 +37,11 @@ Python 3 + GTK 3.
 
 ```sh
 # Debian / Ubuntu
-sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1
+sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-gtklayershell-0.1 gir1.2-ayatanaappindicator3-0.1
 # Fedora
-sudo dnf install python3-gobject gtk3 gtk-layer-shell
+sudo dnf install python3-gobject gtk3 gtk-layer-shell libayatana-appindicator-gtk3
 # Arch
-sudo pacman -S python-gobject gtk3 gtk-layer-shell
+sudo pacman -S python-gobject gtk3 gtk-layer-shell libayatana-appindicator
 
 python3 linux/claude_overlay.py
 ```
@@ -57,6 +57,11 @@ The token is read from `~/.claude/.credentials.json`.
   `GDK_BACKEND=x11 python3 linux/claude_overlay.py`.
 
 Right-click the panel to collapse it, refresh quotas or quit.
+
+**Top bar**: when the AppIndicator library is installed, an icon shows the quotas next to it
+(`10% · 69%`) and holds the same menu, plus show/hide. Ubuntu shows it out of the box; on stock GNOME,
+install the "AppIndicator and KStatusNotifierItem Support" extension. KDE shows the icon and the menu
+but not the text: the quotas are in its tooltip.
 
 ## Debug
 
