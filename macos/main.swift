@@ -165,7 +165,9 @@ final class Store: ObservableObject {
         didSet { UserDefaults.standard.set(collapsed, forKey: "collapsed") }
     }
     @Published var now = Date()
+    @Published var caffeinated = false
     var stopSession: ((SessionRow) -> Void)?
+    var toggleCaffeinate: (() -> Void)?
 }
 
 let isoFrac: ISO8601DateFormatter = {
@@ -895,6 +897,29 @@ struct QuotaBar: View {
     }
 }
 
+struct CaffeinateRow: View {
+    let on: Bool
+    let toggle: () -> Void
+    var body: some View {
+        HStack {
+            Spacer()
+            Button(action: toggle) {
+                HStack(spacing: 5) {
+                    Image(systemName: on ? "cup.and.saucer.fill" : "cup.and.saucer").font(.system(size: 11))
+                    Text(on ? "Écran maintenu allumé" : "Garder l'écran allumé").font(.system(size: 11, weight: .medium))
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(Capsule().fill(on ? Color.orange.opacity(0.3) : Color.white.opacity(0.08)))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(on ? Color.orange : Color.primary)
+            .help(on ? "Arrêter caffeinate -d" : "Lancer caffeinate -d (s'arrête avec l'overlay)")
+            Spacer()
+        }
+    }
+}
+
 struct SessionView: View {
     let s: SessionRow
     let now: Date
@@ -955,6 +980,10 @@ struct OverlayView: View {
                 PulseDot(color: store.sessions.contains { $0.status == "busy" } ? .green : .gray,
                          pulsing: store.sessions.contains { $0.status == "busy" })
                 Text("Claude").font(.system(size: 13, weight: .bold))
+                if store.collapsed, store.caffeinated {
+                    Image(systemName: "cup.and.saucer.fill").font(.system(size: 10))
+                        .foregroundStyle(Color.orange)
+                }
                 if store.collapsed, let q = store.quotas.first {
                     Text("\(Int(q.pct.rounded())) %").font(.system(size: 11, weight: .semibold)).foregroundStyle(quotaColor(q.pct))
                     Text("· \(store.sessions.filter { $0.status == "busy" }.count) actives").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -977,6 +1006,7 @@ struct OverlayView: View {
                         .font(.system(size: 10)).foregroundStyle(.orange)
                 }
                 ForEach(store.quotas.isEmpty ? placeholderQuotas : store.quotas) { QuotaBar(q: $0, now: store.now) }
+                CaffeinateRow(on: store.caffeinated, toggle: { store.toggleCaffeinate?() })
                 if store.sessions.isEmpty {
                     Text("Aucune session Claude ouverte").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
@@ -1031,6 +1061,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var nextQuota = Date.distantPast
     var quotaBackoff: TimeInterval = 0
     let quotaInterval: TimeInterval = 300
+    var caffeinate: Process?
     var clickThroughItem: NSMenuItem!
     var updateItem: NSMenuItem!
     var loginItem: NSMenuItem!
@@ -1080,6 +1111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         store.stopSession = { [weak self] in self?.confirmStop($0) }
+        store.toggleCaffeinate = { [weak self] in self?.toggleCaffeinate() }
         loadCachedQuotas()
         tick()
         runUpdate(silent: true)
@@ -1480,6 +1512,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.messageText = title
         alert.informativeText = text
         alert.runModal()
+    }
+
+    func toggleCaffeinate() {
+        if let running = caffeinate {
+            caffeinate = nil
+            store.caffeinated = false
+            running.terminate()
+            return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+        p.arguments = ["-d", "-w", String(ProcessInfo.processInfo.processIdentifier)]
+        p.terminationHandler = { [weak self] ended in
+            DispatchQueue.main.async {
+                guard let self, self.caffeinate === ended else { return }
+                self.caffeinate = nil
+                self.store.caffeinated = false
+            }
+        }
+        guard (try? p.run()) != nil else { return }
+        caffeinate = p
+        store.caffeinated = true
     }
 
     @objc func refreshQuota() {

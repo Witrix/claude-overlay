@@ -41,6 +41,8 @@ OTHER_FOLDER = "Autre dossier…"
 BG, CARD, BORDER, TROUGH = "#18181c", "#27272b", "#3a3a40", "#3a3a3f"
 FG, DIM = "#eeeeee", "#9a9aa0"
 GREEN, GREY, ORANGE, BLUE, RED = "#34c759", "#8e8e93", "#ff9f0a", "#0a84ff", "#ff453a"
+AWAKE_BG = "#55391a"
+ES_CONTINUOUS, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000002
 LEVEL_COLORS = {"low": GREEN, "mid": ORANGE, "high": RED}
 
 
@@ -72,6 +74,8 @@ if WIN:
     kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
     kernel32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.SetThreadExecutionState.restype = wintypes.DWORD
+    kernel32.SetThreadExecutionState.argtypes = [wintypes.DWORD]
     kernel32.GetModuleHandleW.restype = wintypes.HMODULE
     kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
     user32.RegisterClassW.restype = wintypes.ATOM
@@ -310,6 +314,7 @@ def run_gui(smoke=False):
             self.inbox = queue.Queue()
             self.dragging = None
             self.body = None
+            self.awake = False
 
             self.root = tk.Tk()
             self.root.title("Work overlay")
@@ -591,6 +596,13 @@ def run_gui(smoke=False):
             self.save_config()
             self.render()
 
+        def toggle_awake(self):
+            # The state belongs to this thread (the Tk main loop) and ends with the process.
+            self.awake = not self.awake
+            if WIN:
+                kernel32.SetThreadExecutionState(ES_CONTINUOUS | (ES_DISPLAY_REQUIRED if self.awake else 0))
+            self.render()
+
         def confirm_stop(self, s):
             if not messagebox.askokcancel(
                     f"Arrêter la session {s['project']} ?",
@@ -767,6 +779,8 @@ def run_gui(smoke=False):
             if collapsed and self.quota_rows:
                 left.append(lambda p: L(p, f"{self.quota_rows[0]['pct']:.0f} %", "bold"))
                 left.append(lambda p: L(p, f"· {len(busy)} actives", "label", DIM))
+            if collapsed and self.awake:
+                left.append(lambda p: L(p, "☕", "label", ORANGE))
             totals = f"5h {core.fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {core.fmt_tokens(self.ledger.total(start_of_day))}"
             self.row(body, left, [
                 lambda p: self.button(p, "▾" if collapsed else "▴", self.toggle_collapsed),
@@ -791,6 +805,9 @@ def run_gui(smoke=False):
                     if fraction:
                         tk.Frame(trough, bg=LEVEL_COLORS[core.quota_level(q["pct"])]).place(relwidth=fraction, relheight=1)
                     box.pack(fill="x", pady=(self.px(8), 0))
+                pill = self.button(body, "☕ Écran maintenu allumé" if self.awake else "☕ Garder l'écran allumé", self.toggle_awake)
+                pill.configure(bg=AWAKE_BG if self.awake else CARD, fg=ORANGE if self.awake else FG, padx=self.px(10), pady=self.px(3))
+                pill.pack(pady=(self.px(8), 0))
                 if not self.sessions:
                     L(body, "Aucune session Claude ouverte", "label", DIM).pack(fill="x", pady=(self.px(8), 0))
                 for s in self.sessions:

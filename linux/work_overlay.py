@@ -845,6 +845,9 @@ window { background-color: transparent; }
 .dot-agent { color: #0a84ff; }
 .warn { color: #ff9f0a; font-size: 10px; }
 .flat { background: none; border: none; box-shadow: none; padding: 0 4px; color: #eee; min-height: 0; min-width: 0; }
+.pill { background: rgba(255, 255, 255, 0.08); border: none; box-shadow: none; border-radius: 12px; padding: 3px 10px;
+  color: #eee; font-size: 11px; min-height: 0; }
+.pill-on { background: rgba(255, 159, 10, 0.3); color: #ff9f0a; }
 progressbar trough { min-height: 5px; border-radius: 3px; background-color: rgba(255, 255, 255, 0.12); border: none; }
 progressbar progress { min-height: 5px; border-radius: 3px; border: none; }
 progressbar.low progress { background-color: #34c759; }
@@ -872,7 +875,7 @@ def run_gui():
             break
         except (ValueError, ImportError, AttributeError):
             continue
-    from gi.repository import Gdk, GLib, Gtk
+    from gi.repository import Gdk, Gio, GLib, Gtk
 
     icon_path = Path(__file__).resolve().parent.parent / "macos" / "icon" / "icon.png"
 
@@ -901,6 +904,7 @@ def run_gui():
             self.extras = []
             self.autostart_items = []
             self.extras_state = None
+            self.awake_cookie = None
 
             provider = Gtk.CssProvider()
             provider.load_from_data(CSS)
@@ -1317,6 +1321,24 @@ def run_gui():
             self.save_config()
             self.render()
 
+        def toggle_awake(self, *_):
+            # The session bus drops the inhibition when this process exits.
+            def call(method, args, reply):
+                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                return bus.call_sync("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver",
+                                     method, args, reply, Gio.DBusCallFlags.NONE, 3000, None)
+
+            try:
+                if self.awake_cookie is None:
+                    args = GLib.Variant("(ss)", ("Work overlay", "Garder l'écran allumé"))
+                    self.awake_cookie = call("Inhibit", args, GLib.VariantType("(u)")).unpack()[0]
+                else:
+                    cookie, self.awake_cookie = self.awake_cookie, None
+                    call("UnInhibit", GLib.Variant("(u)", (cookie,)), None)
+            except GLib.Error as e:
+                self.show_message(Gtk.MessageType.ERROR, "Impossible de garder l'écran allumé", e.message)
+            self.render()
+
         def confirm_stop(self, s):
             dialog = Gtk.MessageDialog(
                 transient_for=self.win,
@@ -1447,6 +1469,8 @@ def run_gui():
                 q = self.quota_rows[0]
                 header.pack_start(self.label(f"{q['pct']:.0f} %", "label", "bold", ellipsize=False), False, False, 0)
                 header.pack_start(self.label(f"· {len(busy)} actives", "label", "dim", ellipsize=False), False, False, 0)
+            if collapsed and self.awake_cookie is not None:
+                header.pack_start(self.label("☕", "warn", ellipsize=False), False, False, 0)
             toggle = Gtk.Button(label="▴" if not collapsed else "▾")
             toggle.get_style_context().add_class("flat")
             toggle.connect("clicked", self.toggle_collapsed)
@@ -1472,6 +1496,16 @@ def run_gui():
                     box.pack_start(line, False, False, 0)
                     box.pack_start(bar, False, False, 0)
                     self.root.pack_start(box, False, False, 0)
+                awake = self.awake_cookie is not None
+                pill = Gtk.Button(label="☕ Écran maintenu allumé" if awake else "☕ Garder l'écran allumé")
+                pill.get_style_context().add_class("pill")
+                if awake:
+                    pill.get_style_context().add_class("pill-on")
+                pill.set_halign(Gtk.Align.CENTER)
+                pill.set_tooltip_text("Ne plus empêcher la mise en veille de l'écran" if awake
+                                      else "Empêcher la mise en veille de l'écran tant que l'overlay tourne")
+                pill.connect("clicked", self.toggle_awake)
+                self.root.pack_start(pill, False, False, 0)
                 if not self.sessions:
                     self.root.pack_start(self.label("Aucune session Claude ouverte", "label", "dim"), False, False, 0)
                 for s in self.sessions:
