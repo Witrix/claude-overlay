@@ -291,6 +291,11 @@ struct LinearIssue {
     let branch: String
 }
 
+func issueBranch(linearBranch: String, title: String, labels: [String]) -> String {
+    let isFix = ([title] + labels).contains { $0.range(of: "\\b(bug|fix|hotfix)", options: [.regularExpression, .caseInsensitive]) != nil }
+    return (isFix ? "fix/" : "feat/") + (linearBranch.split(separator: "/").last.map(String.init) ?? linearBranch)
+}
+
 let linearService = "claude-overlay-linear"
 
 func fetchLinearIssues(done: @escaping ([LinearIssue]?) -> Void) {
@@ -301,7 +306,7 @@ func fetchLinearIssues(done: @escaping ([LinearIssue]?) -> Void) {
     req.setValue(key, forHTTPHeaderField: "Authorization")
     req.setValue("application/json", forHTTPHeaderField: "Content-Type")
     req.timeoutInterval = 15
-    let query = "{ viewer { assignedIssues(first: 40, orderBy: updatedAt, filter: { state: { type: { in: [\"started\", \"unstarted\"] } } }) { nodes { identifier title branchName } } } }"
+    let query = "{ viewer { assignedIssues(first: 40, orderBy: updatedAt, filter: { state: { type: { in: [\"started\", \"unstarted\"] } } }) { nodes { identifier title branchName labels { nodes { name } } } } } }"
     req.httpBody = try? JSONSerialization.data(withJSONObject: ["query": query])
     URLSession.shared.dataTask(with: req) { data, _, _ in
         guard let data,
@@ -310,7 +315,9 @@ func fetchLinearIssues(done: @escaping ([LinearIssue]?) -> Void) {
               let list = nodes["nodes"] as? [[String: Any]] else { return done(nil) }
         done(list.compactMap {
             guard let id = $0["identifier"] as? String else { return nil }
-            return LinearIssue(id: id, title: $0["title"] as? String ?? "", branch: $0["branchName"] as? String ?? "")
+            let title = $0["title"] as? String ?? ""
+            let labels = (($0["labels"] as? [String: Any])?["nodes"] as? [[String: Any]] ?? []).compactMap { $0["name"] as? String }
+            return LinearIssue(id: id, title: title, branch: issueBranch(linearBranch: $0["branchName"] as? String ?? id.lowercased(), title: title, labels: labels))
         })
     }.resume()
 }
@@ -441,9 +448,13 @@ func validBranch(_ b: String) -> Bool {
     !b.hasPrefix("-") && b.range(of: "^[A-Za-z0-9._/-]+$", options: .regularExpression) != nil
 }
 
-func skillScript(repo: String, skill: String, args: String, branch: String, push: Bool) -> String {
+func skillScript(repo: String, skill: String, args: String, branch: String, push: Bool, worktree: Bool) -> String {
     var lines = ["#!/bin/zsh", "cd \(shq(repo)) || exit 1"]
-    if !branch.isEmpty {
+    if !branch.isEmpty && worktree {
+        let wt = shq(repo + "-worktrees/" + branch.replacingOccurrences(of: "/", with: "-"))
+        lines.append("[ -d \(wt) ] || git worktree add \(wt) \(shq(branch)) 2>/dev/null || git worktree add -b \(shq(branch)) \(wt) || exit 1")
+        lines.append("cd \(wt) || exit 1")
+    } else if !branch.isEmpty {
         lines.append("git switch \(shq(branch)) 2>/dev/null || git switch -c \(shq(branch)) || exit 1")
     }
     lines.append("claude \(shq(args.isEmpty ? "/\(skill)" : "/\(skill) \(args)"))")
@@ -821,10 +832,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         linear.target = self
         linear.action = #selector(linearPicked(_:))
         branchField = branch
-        let stack = NSStackView(views: [popup, linear, args, branch, push])
+        let worktree = NSButton(checkboxWithTitle: "Worktree séparé pour la branche (dossier <repo>-worktrees)", target: nil, action: nil)
+        worktree.state = .on
+        let stack = NSStackView(views: [popup, linear, args, branch, worktree, push])
         stack.orientation = .vertical
         stack.alignment = .leading
-        stack.frame = NSRect(x: 0, y: 0, width: 380, height: 150)
+        stack.frame = NSRect(x: 0, y: 0, width: 380, height: 175)
         for v in [popup, linear, args, branch] { v.widthAnchor.constraint(equalToConstant: 380).isActive = true }
 
         let alert = NSAlert()
@@ -857,7 +870,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let picked = linear.indexOfSelectedItem - 1
         let allArgs = ((issues.indices.contains(picked) ? [issues[picked].id] : []) + [args.stringValue])
             .filter { !$0.isEmpty }.joined(separator: " ")
-        let script = skillScript(repo: repo, skill: skill, args: allArgs, branch: b, push: push.state == .on)
+        let script = skillScript(repo: repo, skill: skill, args: allArgs, branch: b, push: push.state == .on, worktree: worktree.state == .on)
         guard (try? script.write(to: file, atomically: true, encoding: .utf8)) != nil else { return }
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
         NSWorkspace.shared.open(file)
@@ -1076,9 +1089,14 @@ if CommandLine.arguments.contains("--dump") {
     sem.wait()
     precondition(quotaLevel(79.9) == 0 && quotaLevel(80) == 80 && quotaLevel(96) == 95)
     if CommandLine.arguments.contains("--notify") { notify("Quota Claude : test \"x\"", "80 % utilisés"); sleep(1) }
+    precondition(issueBranch(linearBranch: "amazin/myc-1-add-x", title: "Add x", labels: ["Feature"]) == "feat/myc-1-add-x")
+    precondition(issueBranch(linearBranch: "amazin/myc-2-crash", title: "Crash", labels: ["Bug"]) == "fix/myc-2-crash")
+    precondition(issueBranch(linearBranch: "myc-3-prefix", title: "Fix the prefix", labels: []) == "fix/myc-3-prefix")
+    precondition(skillScript(repo: "/r", skill: "s", args: "A-1", branch: "feat/x", push: false, worktree: true)
+        == "#!/bin/zsh\ncd '/r' || exit 1\n[ -d '/r-worktrees/feat-x' ] || git worktree add '/r-worktrees/feat-x' 'feat/x' 2>/dev/null || git worktree add -b 'feat/x' '/r-worktrees/feat-x' || exit 1\ncd '/r-worktrees/feat-x' || exit 1\nclaude '/s A-1'\n")
     precondition(shq("a'b") == "'a'\\''b'")
     precondition(validBranch("feat/x-1") && !validBranch("-f") && !validBranch("a b") && !validBranch("a;b"))
-    precondition(skillScript(repo: "/r", skill: "p:s", args: "", branch: "b", push: true)
+    precondition(skillScript(repo: "/r", skill: "p:s", args: "", branch: "b", push: true, worktree: false)
         == "#!/bin/zsh\ncd '/r' || exit 1\ngit switch 'b' 2>/dev/null || git switch -c 'b' || exit 1\nclaude '/p:s'\ngit push -u origin 'b'\n")
     exit(0)
 }

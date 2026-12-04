@@ -38,19 +38,53 @@ The same menu opens from the `⋯` button in the panel header. It also has:
   still shows.
 - **Lancer un skill**: your skills, grouped by plugin. Pick one, then choose the repo, optional
   arguments, an optional Linear issue and an optional branch. Claude Code opens in Terminal in that
-  repo, on that branch (created if needed), and runs `/plugin:skill <issue> <arguments>`. Tick
+  repo, on that branch (created if needed), and runs `/plugin:skill <issue> <arguments>`. With
+  "Worktree séparé" ticked (the default), the branch is checked out in its own folder,
+  `<repo>-worktrees/<branch>`, so your working copy and the sessions running in it are untouched;
+  running the same branch again reuses that folder. Remove it with `git worktree remove <folder>`
+  once the branch is merged. Tick
   "Pousser la branche" to run `git push -u origin <branch>` when Claude exits; it pushes the commits
   that exist then, it does not commit for you.
 
-To list your Linear issues (assigned to you, started or to do) in that dialog, create a personal
-API key (Linear → Settings → Security & access) and store it once:
+### Linear issues in the skill dialog
+
+The skill dialog can list your Linear issues, so you can run a skill on one without typing its
+identifier. It needs a Linear personal API key, stored in the macOS keychain.
+
+Set it up once:
+
+1. In Linear, open Settings → Security & access → Personal API keys and create a key. It starts
+   with `lin_api_`. Read access is enough.
+2. Store it in the keychain. The command asks for the key: paste it and press Enter (nothing is
+   displayed while you paste).
+
+   ```sh
+   security add-generic-password -s claude-overlay-linear -a "$USER" -w
+   ```
+
+3. Wait a minute: the overlay reads the key again every 60 seconds, no restart needed. To check
+   right away, run the app with `--dump` (see Debug): it prints `linear: N issues` and the list, or
+   `linear: unavailable` when the key is missing or rejected.
+
+Use it:
+
+1. Open the menu → **Lancer un skill** and pick a skill.
+2. In the second dropdown, pick an issue. It lists up to 40 issues assigned to you that are started
+   or to do, the most recently updated first.
+3. The branch field fills with a name built from the issue: `fix/myc-2531-crash-on-save` when the
+   issue has a bug or fix label, or "bug" / "fix" in its title, and `feat/myc-2529-video-partage…`
+   otherwise. Change it, or empty it to stay on the current branch.
+4. Click **Lancer**. The issue identifier goes in front of your arguments: the skill runs as
+   `/plugin:skill MYC-2529 <arguments>`.
+
+To change the key, run the same command with `-U`. To remove it:
 
 ```sh
-security add-generic-password -s claude-overlay-linear -a "$USER" -w
+security add-generic-password -U -s claude-overlay-linear -a "$USER" -w
+security delete-generic-password -s claude-overlay-linear
 ```
 
-Picking an issue adds its identifier to the arguments and fills the branch with Linear's branch
-name for it.
+The key is only sent to `https://api.linear.app/graphql`.
 
 Other behaviours:
 
@@ -84,7 +118,15 @@ The token is read from `~/.claude/.credentials.json`.
   keep it on top with Alt+Space → "Always on Top", or run it under XWayland with
   `GDK_BACKEND=x11 python3 linux/claude_overlay.py`.
 
-Right-click the panel to collapse it, refresh quotas or quit.
+Right-click the panel to collapse it, refresh quotas or quit. The menu also has **Derniers
+artifacts** and **Lancer un skill**, which work as on macOS (see above), with these differences:
+
+- the skill opens in the first terminal found (`x-terminal-emulator`, `gnome-terminal`, `konsole`,
+  `xfce4-terminal`, `kitty`, `alacritty`, `foot`, `xterm`). To pick another one, set `terminal` in
+  `~/.config/claude-overlay/config.json` to the command that runs a program, e.g.
+  `"terminal": "wezterm start --"`;
+- the Linear key goes in the same file, `"linear_api_key": "lin_api_…"`, or in the
+  `LINEAR_API_KEY` environment variable.
 
 **Top bar**: when the AppIndicator library is installed, an icon shows the quotas next to it
 (`10% · 69%`) and holds the same menu, plus show/hide. Ubuntu shows it out of the box; on stock GNOME,

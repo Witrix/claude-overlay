@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 import json
 import os
+import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -124,6 +128,142 @@ def cutoff_time():
     return min(start_of_day, now - 5 * 3600)
 
 
+def new_lines(offsets, cutoff):
+    for path in PROJECTS_DIR.rglob("*.jsonl"):
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        if st.st_mtime < cutoff:
+            continue
+        key = str(path)
+        off = offsets.get(key, 0)
+        if st.st_size < off:
+            off = 0
+        if st.st_size == off:
+            continue
+        try:
+            with open(path, "rb") as f:
+                f.seek(off)
+                data = f.read()
+        except OSError:
+            continue
+        last_nl = data.rfind(b"\n")
+        if last_nl < 0:
+            continue
+        chunk = data[: last_nl + 1]
+        offsets[key] = off + len(chunk)
+        yield st.st_mtime, chunk.split(b"\n")
+
+
+class ArtifactScanner:
+    def __init__(self):
+        self.offsets = {}
+        self.by_url = {}
+
+    def scan(self):
+        for mtime, lines in new_lines(self.offsets, time.time() - 30 * 86400):
+            for line in lines:
+                if b'"url":"https://claude.ai/' not in line:
+                    continue
+                try:
+                    o = json.loads(line)
+                except ValueError:
+                    continue
+                r = o.get("toolUseResult") if isinstance(o, dict) else None
+                url = r.get("url") if isinstance(r, dict) else None
+                if not isinstance(url, str) or "/artifact/" not in url:
+                    continue
+                date = parse_date(o.get("timestamp")) or mtime
+                old = self.by_url.get(url)
+                if old and old["date"] > date:
+                    continue
+                title = r.get("title") or (old or {}).get("title") or os.path.basename(r.get("path") or url)
+                self.by_url[url] = {"url": url, "title": title, "date": date}
+        return sorted(self.by_url.values(), key=lambda a: -a["date"])[:15]
+
+
+def list_skills():
+    roots = [("anthropic-skills", CLAUDE_DIR / "skills")]
+    try:
+        plugins = json.loads((CLAUDE_DIR / "plugins" / "installed_plugins.json").read_text()).get("plugins", {})
+    except (OSError, ValueError):
+        plugins = {}
+    for key, installs in plugins.items():
+        if installs and installs[0].get("installPath"):
+            roots.append((key.split("@")[0], Path(installs[0]["installPath"]) / "skills"))
+    out = []
+    for plugin, root in roots:
+        names = sorted({f.parent.name for f in root.rglob("SKILL.md") if not {"deprecated", "in-progress"} & set(f.parts)})
+        if names:
+            out.append((plugin, names))
+    return sorted(out)
+
+
+def recent_projects():
+    seen = []
+    for o in reversed(read_tail(CLAUDE_DIR / "history.jsonl", 400_000)):
+        project = o.get("project") if isinstance(o, dict) else None
+        if project and project not in seen and os.path.exists(os.path.join(project, ".git")):
+            seen.append(project)
+    return seen
+
+
+def valid_branch(b):
+    return not b.startswith("-") and re.fullmatch(r"[A-Za-z0-9._/-]+", b) is not None
+
+
+def issue_branch(linear_branch, title, labels):
+    is_fix = any(re.search(r"\b(bug|fix|hotfix)", t, re.I) for t in [title, *labels])
+    return ("fix/" if is_fix else "feat/") + linear_branch.split("/")[-1]
+
+
+def skill_script(repo, skill, args, branch, push, worktree):
+    q = shlex.quote
+    lines = ["#!/bin/bash", f"cd {q(repo)} || exit 1"]
+    if branch and worktree:
+        wt = q(repo + "-worktrees/" + branch.replace("/", "-"))
+        lines.append(f"[ -d {wt} ] || git worktree add {wt} {q(branch)} 2>/dev/null || git worktree add -b {q(branch)} {wt} || exit 1")
+        lines.append(f"cd {wt} || exit 1")
+    elif branch:
+        lines.append(f"git switch {q(branch)} 2>/dev/null || git switch -c {q(branch)} || exit 1")
+    lines.append("claude " + q(f"/{skill} {args}".strip()))
+    if push and branch:
+        lines.append(f"git push -u origin {q(branch)}")
+    return "\n".join(lines) + "\n"
+
+
+def terminal_command(script, configured=None):
+    inner = ["bash", "-c", f"{shlex.quote(script)}; exec bash"]
+    if configured:
+        return shlex.split(configured) + inner
+    for term, flag in (("x-terminal-emulator", "-e"), ("gnome-terminal", "--"), ("konsole", "-e"), ("xfce4-terminal", "-x"),
+                       ("kitty", None), ("alacritty", "-e"), ("foot", None), ("xterm", "-e")):
+        if shutil.which(term):
+            return [term, *([flag] if flag else []), *inner]
+    return None
+
+
+def linear_key(config):
+    return os.environ.get("LINEAR_API_KEY") or config.get("linear_api_key")
+
+
+def fetch_linear(key):
+    query = ('{ viewer { assignedIssues(first: 40, orderBy: updatedAt, filter: { state: { type: { in: ["started", "unstarted"] } } }) '
+             "{ nodes { identifier title branchName labels { nodes { name } } } } } }")
+    req = urllib.request.Request("https://api.linear.app/graphql", data=json.dumps({"query": query}).encode(),
+                                 headers={"Authorization": key, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            nodes = json.load(resp)["data"]["viewer"]["assignedIssues"]["nodes"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return [{"id": n["identifier"], "title": n.get("title") or "",
+             "branch": issue_branch(n.get("branchName") or n["identifier"].lower(), n.get("title") or "",
+                                    [l["name"] for l in (n.get("labels") or {}).get("nodes", [])])}
+            for n in nodes]
+
+
 class Ledger:
     def __init__(self):
         self.offsets = {}
@@ -132,31 +272,8 @@ class Ledger:
 
     def scan(self):
         cutoff = cutoff_time()
-        for path in PROJECTS_DIR.rglob("*.jsonl"):
-            try:
-                st = path.stat()
-            except OSError:
-                continue
-            if st.st_mtime < cutoff:
-                continue
-            key = str(path)
-            off = self.offsets.get(key, 0)
-            if st.st_size < off:
-                off = 0
-            if st.st_size == off:
-                continue
-            try:
-                with open(path, "rb") as f:
-                    f.seek(off)
-                    data = f.read()
-            except OSError:
-                continue
-            last_nl = data.rfind(b"\n")
-            if last_nl < 0:
-                continue
-            chunk = data[: last_nl + 1]
-            self.offsets[key] = off + len(chunk)
-            for line in chunk.split(b"\n"):
+        for _mtime, lines in new_lines(self.offsets, cutoff):
+            for line in lines:
                 if b'"usage"' not in line:
                     continue
                 try:
@@ -390,6 +507,28 @@ def dump():
         print(f"[{s['status']}] {s['project']} — {s['title']} — {s['activity']} ({fmt_age(s['updated'], now)}, {fmt_tokens(s['tokens5h'])})")
         for a in s["agents"]:
             print(f"   ↳ {a['label']} [{a['kind']}] {a['activity']}")
+    for a in ArtifactScanner().scan():
+        print(f"artifact: {a['title']} ({fmt_age(a['date'], now)}) {a['url']}")
+    for plugin, names in list_skills():
+        print(f"skills {plugin}: {', '.join(names)}")
+    print("repos:", ", ".join(recent_projects()))
+    try:
+        key = linear_key(json.loads(CONFIG_FILE.read_text()))
+    except (OSError, ValueError):
+        key = linear_key({})
+    issues = fetch_linear(key) if key else None
+    print("linear:", "unavailable" if issues is None else f"{len(issues)} issues")
+    for i in issues or []:
+        print(f"   {i['id']} — {shorten(i['title'], 50)} [{i['branch']}]")
+    assert valid_branch("feat/x-1") and not valid_branch("-f") and not valid_branch("a b") and not valid_branch("a;b")
+    assert issue_branch("amazin/myc-1-add-x", "Add x", ["Feature"]) == "feat/myc-1-add-x"
+    assert issue_branch("amazin/myc-2-crash", "Crash", ["Bug"]) == "fix/myc-2-crash"
+    assert skill_script("/r", "p:s", "", "b", True, False) == (
+        "#!/bin/bash\ncd /r || exit 1\ngit switch b 2>/dev/null || git switch -c b || exit 1\nclaude /p:s\ngit push -u origin b\n")
+    assert skill_script("/r", "s", "A-1; x", "feat/x", False, True) == (
+        "#!/bin/bash\ncd /r || exit 1\n[ -d /r-worktrees/feat-x ] || git worktree add /r-worktrees/feat-x feat/x 2>/dev/null"
+        " || git worktree add -b feat/x /r-worktrees/feat-x || exit 1\ncd /r-worktrees/feat-x || exit 1\nclaude '/s A-1; x'\n")
+    assert terminal_command("/tmp/a b.sh", "wezterm start --") == ["wezterm", "start", "--", "bash", "-c", "'/tmp/a b.sh'; exec bash"]
     if "--quota" in sys.argv:
         rows, err, _ = QuotaFetcher().fetch()
         for r in rows or []:
@@ -467,6 +606,12 @@ def run_gui():
                 self.quota_updated = cached["updated"]
                 self.next_quota = cached["updated"] + QUOTA_INTERVAL
             self.sessions = []
+            self.artifact_scanner = ArtifactScanner()
+            self.artifacts = []
+            self.linear = None
+            self.next_extras = 0
+            self.extras = []
+            self.extras_state = None
 
             provider = Gtk.CssProvider()
             provider.load_from_data(CSS)
@@ -567,16 +712,121 @@ def run_gui():
                         ("Rafraîchir les quotas", self.refresh_quota),
                         ("Mettre à jour depuis GitHub", self.update_from_github),
                         None,
+                        ("Derniers artifacts", Gtk.Menu()),
+                        ("Lancer un skill", Gtk.Menu()),
+                        None,
                         ("Quitter", lambda *_: Gtk.main_quit())]
             for entry in entries:
                 if entry is None:
                     menu.append(Gtk.SeparatorMenuItem())
                     continue
                 item = Gtk.MenuItem(label=entry[0])
-                item.connect("activate", entry[1])
+                if isinstance(entry[1], Gtk.Menu):
+                    item.set_submenu(entry[1])
+                else:
+                    item.connect("activate", entry[1])
                 menu.append(item)
+            self.extras.append((entries[-5][1], entries[-4][1]))
             menu.show_all()
             return menu
+
+        def fill_extras(self):
+            now = time.time()
+            arts = [(f"{shorten(a['title'], 60)}  ·  {fmt_age(a['date'], now)}", a["url"]) for a in self.artifacts]
+            skills = list_skills()
+            if (arts, skills) == self.extras_state:
+                return
+            self.extras_state = (arts, skills)
+            for arts_menu, skills_menu in self.extras:
+                for m in (arts_menu, skills_menu):
+                    for child in m.get_children():
+                        m.remove(child)
+                for label, url in arts:
+                    item = Gtk.MenuItem(label=label)
+                    item.connect("activate", lambda _i, url=url: subprocess.Popen(["xdg-open", url]))
+                    arts_menu.append(item)
+                if not arts:
+                    item = Gtk.MenuItem(label="Aucun artifact sur 30 jours")
+                    item.set_sensitive(False)
+                    arts_menu.append(item)
+                for plugin, names in skills:
+                    sub = Gtk.Menu()
+                    for name in names:
+                        item = Gtk.MenuItem(label=name)
+                        item.connect("activate", lambda _i, skill=f"{plugin}:{name}": self.run_skill(skill))
+                        sub.append(item)
+                    parent = Gtk.MenuItem(label=plugin)
+                    parent.set_submenu(sub)
+                    skills_menu.append(parent)
+                arts_menu.show_all()
+                skills_menu.show_all()
+
+        def extras_done(self, artifacts, issues):
+            self.artifacts = artifacts
+            self.linear = issues
+            self.fill_extras()
+            return False
+
+        def run_skill(self, skill):
+            repos = recent_projects()
+            last = self.config.get("skill_repo")
+            if last in repos:
+                repos.remove(last)
+                repos.insert(0, last)
+            issues = self.linear or []
+            dialog = Gtk.Dialog(title=f"/{skill}", transient_for=self.win)
+            dialog.add_buttons("Annuler", Gtk.ResponseType.CANCEL, "Lancer", Gtk.ResponseType.OK)
+            box = dialog.get_content_area()
+            box.set_spacing(6)
+            box.set_border_width(10)
+            repo = Gtk.ComboBoxText()
+            for r in repos + ["Autre dossier…"]:
+                repo.append_text(r)
+            repo.set_active(0)
+            linear = Gtk.ComboBoxText()
+            linear.append_text("Linear indisponible (linear_api_key dans config.json)" if self.linear is None else "Aucune tâche Linear")
+            for i in issues:
+                linear.append_text(f"{i['id']} — {shorten(i['title'], 50)}")
+            linear.set_active(0)
+            args = Gtk.Entry(placeholder_text="Arguments (optionnel)")
+            branch = Gtk.Entry(placeholder_text="Branche (vide = branche courante)")
+            linear.connect("changed", lambda c: c.get_active() > 0 and branch.set_text(issues[c.get_active() - 1]["branch"]))
+            worktree = Gtk.CheckButton(label="Worktree séparé pour la branche (dossier <repo>-worktrees)")
+            worktree.set_active(True)
+            push = Gtk.CheckButton(label="Pousser la branche quand Claude se termine")
+            for w in (repo, linear, args, branch, worktree, push):
+                box.add(w)
+            dialog.show_all()
+            ok = dialog.run() == Gtk.ResponseType.OK
+            path = repo.get_active_text() if repo.get_active() < len(repos) else None
+            picked = linear.get_active() - 1
+            all_args = " ".join(x for x in ([issues[picked]["id"]] if picked >= 0 else []) + [args.get_text().strip()] if x)
+            b = branch.get_text().strip()
+            use_worktree, do_push = worktree.get_active(), push.get_active()
+            dialog.destroy()
+            if not ok:
+                return
+            if path is None:
+                chooser = Gtk.FileChooserDialog(title="Dossier du dépôt", transient_for=self.win, action=Gtk.FileChooserAction.SELECT_FOLDER)
+                chooser.add_buttons("Annuler", Gtk.ResponseType.CANCEL, "Choisir", Gtk.ResponseType.OK)
+                path = chooser.get_filename() if chooser.run() == Gtk.ResponseType.OK else None
+                chooser.destroy()
+                if not path:
+                    return
+            if b and not valid_branch(b):
+                self.show_message(Gtk.MessageType.ERROR, "Nom de branche invalide", b)
+                return
+            self.config["skill_repo"] = path
+            self.save_config()
+            fd, script = tempfile.mkstemp(prefix="claude-overlay-skill-", suffix=".sh")
+            with os.fdopen(fd, "w") as f:
+                f.write(skill_script(path, skill, all_args, b, do_push, use_worktree))
+            os.chmod(script, 0o700)
+            command = terminal_command(script, self.config.get("terminal"))
+            if not command:
+                self.show_message(Gtk.MessageType.ERROR, "Aucun terminal trouvé", 'Ajoutez "terminal" dans config.json, par exemple "kitty".')
+                return
+            subprocess.Popen(command)
 
         def toggle_visible(self, *_):
             if self.win.get_visible():
@@ -670,6 +920,15 @@ def run_gui():
 
         def tick(self):
             now = time.time()
+            if now >= self.next_extras:
+                self.next_extras = now + 60
+
+                def extras():
+                    found = self.artifact_scanner.scan()
+                    key = linear_key(self.config)
+                    GLib.idle_add(self.extras_done, found, fetch_linear(key) if key else None)
+
+                threading.Thread(target=extras, daemon=True).start()
             if now >= self.next_quota:
                 self.next_quota = now + 3600
 
