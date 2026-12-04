@@ -2,10 +2,154 @@ import Cocoa
 import SwiftUI
 import Darwin
 import ServiceManagement
+import CryptoKit
 
 let claudeDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".claude")
 let projectsDir = claudeDir.appendingPathComponent("projects")
 let sessionsDir = claudeDir.appendingPathComponent("sessions")
+
+let updateRepo = "Witrix/claude-overlay"
+let updatePublicKey = "fMlBrVMV8y2LBfwMYPm1ChQGfmg6HfFxczQkEWa6e1c="
+
+struct Release {
+    let version: String
+    let notes: String
+    let assets: [String: URL]
+}
+
+final class RedirectGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        var next = request
+        if request.url?.host != task.originalRequest?.url?.host {
+            next.setValue(nil, forHTTPHeaderField: "Authorization")
+        }
+        completionHandler(next)
+    }
+}
+
+final class HTTPResult {
+    var status = 0
+    var data = Data()
+}
+
+let updateSession = URLSession(configuration: .ephemeral, delegate: RedirectGuard(), delegateQueue: nil)
+
+func httpGet(_ url: URL, accept: String, token: String?) -> HTTPResult {
+    var req = URLRequest(url: url, timeoutInterval: 60)
+    req.setValue(accept, forHTTPHeaderField: "Accept")
+    if let token, url.host == "api.github.com" {
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+    }
+    let result = HTTPResult()
+    let sem = DispatchSemaphore(value: 0)
+    updateSession.dataTask(with: req) { data, resp, _ in
+        result.status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        result.data = data ?? Data()
+        sem.signal()
+    }.resume()
+    sem.wait()
+    return result
+}
+
+func shell(_ script: String, _ args: [String]) -> (ok: Bool, output: String) {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+    p.arguments = ["-c", script, "update"] + args
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = pipe
+    guard (try? p.run()) != nil else { return (false, "") }
+    let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+    p.waitUntilExit()
+    return (p.terminationStatus == 0, output)
+}
+
+func gitHubToken() -> String? {
+    let fill = shell("xcode-select -p >/dev/null 2>&1 || exit 1\nprintf 'protocol=https\\nhost=github.com\\n\\n' | GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never git credential fill 2>/dev/null", [])
+    guard fill.ok else { return nil }
+    return fill.output.split(separator: "\n").first { $0.hasPrefix("password=") }.map { String($0.dropFirst(9)) }
+}
+
+func isNewer(_ candidate: String, than current: String) -> Bool {
+    let a = candidate.split(separator: ".").map { Int($0) ?? 0 }
+    let b = current.split(separator: ".").map { Int($0) ?? 0 }
+    for i in 0..<max(a.count, b.count) {
+        let x = i < a.count ? a[i] : 0
+        let y = i < b.count ? b[i] : 0
+        if x != y { return x > y }
+    }
+    return false
+}
+
+func validSignature(_ signature: Data, for data: Data) -> Bool {
+    let text = String(decoding: signature, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    guard let raw = Data(base64Encoded: updatePublicKey),
+          let key = try? Curve25519.Signing.PublicKey(rawRepresentation: raw),
+          let sig = Data(base64Encoded: text) else { return false }
+    return key.isValidSignature(sig, for: data)
+}
+
+func latestRelease() -> (release: Release?, token: String?, error: String) {
+    let url = URL(string: "https://api.github.com/repos/\(updateRepo)/releases/latest")!
+    var token: String?
+    var r = httpGet(url, accept: "application/vnd.github+json", token: nil)
+    if [401, 403, 404].contains(r.status), let found = gitHubToken() {
+        token = found
+        r = httpGet(url, accept: "application/vnd.github+json", token: found)
+    }
+    guard r.status == 200,
+          let o = try? JSONSerialization.jsonObject(with: r.data) as? [String: Any],
+          let tag = o["tag_name"] as? String else {
+        switch r.status {
+        case 0: return (nil, nil, "GitHub est injoignable.")
+        case 404: return (nil, nil, "Aucune release trouvée : rien n'est publié, ou le repo est privé et git n'a pas d'identifiants GitHub.")
+        default: return (nil, nil, "GitHub a répondu HTTP \(r.status).")
+        }
+    }
+    var assets: [String: URL] = [:]
+    for a in o["assets"] as? [[String: Any]] ?? [] {
+        if let name = a["name"] as? String, let u = (a["url"] as? String).flatMap({ URL(string: $0) }) {
+            assets[name] = u
+        }
+    }
+    let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+    return (Release(version: version, notes: o["body"] as? String ?? "", assets: assets), token, "")
+}
+
+func installRelease(_ release: Release, token: String?, over bundle: URL) -> String? {
+    guard let zipURL = release.assets["ClaudeOverlay.zip"], let sigURL = release.assets["ClaudeOverlay.zip.sig"] else {
+        return "La release ne contient pas ClaudeOverlay.zip et sa signature."
+    }
+    let zip = httpGet(zipURL, accept: "application/octet-stream", token: token)
+    let sig = httpGet(sigURL, accept: "application/octet-stream", token: token)
+    guard zip.status == 200, sig.status == 200 else {
+        return "Téléchargement impossible (HTTP \(zip.status) / \(sig.status))."
+    }
+    guard validSignature(sig.data, for: zip.data) else {
+        return "Signature invalide : mise à jour refusée."
+    }
+    let fm = FileManager.default
+    do {
+        let tmp = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: bundle, create: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let zipFile = tmp.appendingPathComponent("ClaudeOverlay.zip")
+        try zip.data.write(to: zipFile)
+        let unzip = shell("/usr/bin/ditto -x -k \"$1\" \"$2\" 2>&1", [zipFile.path, tmp.path])
+        let app = tmp.appendingPathComponent("ClaudeOverlay.app")
+        let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
+        guard unzip.ok, fm.fileExists(atPath: app.appendingPathComponent("Contents/MacOS/ClaudeOverlay").path) else {
+            return "Archive illisible."
+        }
+        guard info?["CFBundleShortVersionString"] as? String == release.version else {
+            return "L'archive ne correspond pas à la version annoncée."
+        }
+        _ = try fm.replaceItemAt(bundle, withItemAt: app)
+    } catch {
+        return error.localizedDescription
+    }
+    return nil
+}
 
 struct AgentRow: Identifiable, Equatable {
     let id: String
@@ -778,7 +922,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         clickThroughItem.state = panel.ignoresMouseEvents ? .on : .off
         menu.addItem(withTitle: "Réduire / déplier", action: #selector(toggleCollapsed), keyEquivalent: "")
         menu.addItem(withTitle: "Rafraîchir les quotas", action: #selector(refreshQuota), keyEquivalent: "")
-        updateItem = menu.addItem(withTitle: "Mettre à jour depuis GitHub", action: #selector(updateFromGitHub), keyEquivalent: "")
+        updateItem = menu.addItem(withTitle: "Vérifier les mises à jour", action: #selector(updateFromGitHub), keyEquivalent: "")
         loginItem = menu.addItem(withTitle: "Lancer au démarrage", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
         loginItem.state = SMAppService.mainApp.status == .enabled ? .on : .off
         menu.addItem(.separator())
@@ -950,51 +1094,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func runUpdate(silent: Bool) {
-        guard let repo = Bundle.main.object(forInfoDictionaryKey: "ClaudeOverlayRepo") as? String else {
-            if !silent {
-                showAlert("Mise à jour impossible", "Dossier du repo inconnu : recompile l'app avec macos/build.sh.")
-            }
-            return
-        }
-        let built = Bundle.main.object(forInfoDictionaryKey: "ClaudeOverlayCommit") as? String ?? ""
+        let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        if silent && current == "dev" { return }
         updateItem.title = "Mise à jour…"
         updateItem.action = nil
         let finish = {
-            self.updateItem.title = "Mettre à jour depuis GitHub"
+            self.updateItem.title = "Vérifier les mises à jour"
             self.updateItem.action = #selector(self.updateFromGitHub)
         }
         DispatchQueue.global().async {
-            let check = self.shell("set -e\ncd \"$1\"\ngit fetch --quiet 2>&1\ngit log --oneline 'HEAD..@{upstream}' 2>&1", [repo])
-            let head = self.shell("git -C \"$1\" rev-parse HEAD", [repo]).output.trimmingCharacters(in: .whitespacesAndNewlines)
+            let latest = latestRelease()
             DispatchQueue.main.async {
-                let incoming = check.output.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard check.ok else {
+                guard let release = latest.release else {
                     finish()
-                    if !silent { self.showAlert("Échec de la mise à jour", String(check.output.suffix(1500))) }
+                    if !silent { self.showAlert("Échec de la mise à jour", latest.error) }
                     return
                 }
-                if incoming.isEmpty && head == built {
+                guard isNewer(release.version, than: current) else {
                     finish()
-                    if !silent { self.showAlert("Déjà à jour", "Aucune nouveauté sur GitHub.") }
+                    if !silent { self.showAlert("Déjà à jour", "Version \(current).") }
                     return
                 }
-                if !incoming.isEmpty && !self.confirmUpdate(incoming) {
+                guard self.confirmUpdate(release, current: current) else {
                     finish()
                     return
                 }
-                let quiet = silent && incoming.isEmpty
+                let bundle = Bundle.main.bundleURL
                 DispatchQueue.global().async {
-                    let build = self.shell("set -e\ncd \"$1\"\ngit merge --ff-only '@{upstream}' 2>&1\n./macos/build.sh 2>&1", [repo])
+                    let error = installRelease(release, token: latest.token, over: bundle)
                     DispatchQueue.main.async {
                         finish()
-                        guard build.ok else {
-                            if !quiet { self.showAlert("Échec de la mise à jour", String(build.output.suffix(1500))) }
+                        if let error {
+                            self.showAlert("Échec de la mise à jour", error)
                             return
                         }
-                        let app = URL(fileURLWithPath: repo).appendingPathComponent("macos/ClaudeOverlay.app").path
                         let relaunch = Process()
                         relaunch.executableURL = URL(fileURLWithPath: "/bin/sh")
-                        relaunch.arguments = ["-c", "sleep 1; open \"$0\"", app]
+                        relaunch.arguments = ["-c", "sleep 1; open \"$0\"", bundle.path]
                         try? relaunch.run()
                         NSApp.terminate(nil)
                     }
@@ -1003,24 +1139,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func shell(_ script: String, _ args: [String]) -> (ok: Bool, output: String) {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = ["-c", script, "update"] + args
-        let pipe = Pipe()
-        p.standardOutput = pipe
-        p.standardError = pipe
-        guard (try? p.run()) != nil else { return (false, "") }
-        let output = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        p.waitUntilExit()
-        return (p.terminationStatus == 0, output)
-    }
-
-    func confirmUpdate(_ commits: String) -> Bool {
+    func confirmUpdate(_ release: Release, current: String) -> Bool {
         NSApp.activate(ignoringOtherApps: true)
         let alert = NSAlert()
-        alert.messageText = "Mise à jour disponible"
-        alert.informativeText = "Nouveaux commits sur GitHub :\n\n\(String(commits.prefix(1500)))\n\nL'app sera recompilée puis relancée."
+        alert.messageText = "Version \(release.version) disponible"
+        alert.informativeText = "Version actuelle : \(current)\n\n\(String(release.notes.prefix(1500)))\n\nL'app sera téléchargée, vérifiée puis relancée."
         alert.addButton(withTitle: "Mettre à jour")
         alert.addButton(withTitle: "Plus tard")
         return alert.runModal() == .alertFirstButtonReturn
@@ -1158,6 +1281,8 @@ if CommandLine.arguments.contains("--dump") {
     precondition(skillScript(repo: "/r", skill: "s", args: "A-1", branch: "feat/x", push: false, worktree: true)
         == "#!/bin/zsh\ncd '/r' || exit 1\n[ -d '/r-worktrees/feat-x' ] || git worktree add '/r-worktrees/feat-x' 'feat/x' 2>/dev/null || git worktree add -b 'feat/x' '/r-worktrees/feat-x' || exit 1\ncd '/r-worktrees/feat-x' || exit 1\nclaude '/s A-1'\n")
     precondition(shq("a'b") == "'a'\\''b'")
+    precondition(isNewer("1.2.0", than: "1.1.9") && isNewer("1.10", than: "1.9.3") && isNewer("0.1", than: "dev"))
+    precondition(!isNewer("1.2", than: "1.2.0") && !isNewer("1.1.9", than: "1.2.0"))
     precondition(validBranch("feat/x-1") && !validBranch("-f") && !validBranch("a b") && !validBranch("a;b"))
     precondition(skillScript(repo: "/r", skill: "p:s", args: "", branch: "b", push: true, worktree: false)
         == "#!/bin/zsh\ncd '/r' || exit 1\ngit switch 'b' 2>/dev/null || git switch -c 'b' || exit 1\nclaude '/p:s'\ngit push -u origin 'b'\n")

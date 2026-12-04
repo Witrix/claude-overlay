@@ -14,10 +14,10 @@ A small always-on-top panel that shows what Claude Code is doing right now:
 - the subagents each session is running, and what they are doing.
 
 Quotas refresh every 5 minutes (slower when the API rate-limits). Each session has a stop button that
-ends its Claude Code process, after a confirmation. At launch, and from the menu, the app checks this
-repository for new commits. It lists them and asks before it applies them: nothing is downloaded into
-your working copy or run without your confirmation. It then restarts itself (the macOS version
-rebuilds first).
+ends its Claude Code process, after a confirmation. At launch, and from the menu (**Vérifier les
+mises à jour**), the app checks this repository for a newer release. It shows the release notes and
+asks before it installs: nothing is downloaded or run without your confirmation. It then checks the
+download's signature, replaces itself and restarts (see [Updates](#updates)).
 
 It reads Claude Code's local files in `~/.claude` (or `$CLAUDE_CONFIG_DIR`). For quotas it calls
 `https://api.anthropic.com/api/oauth/usage` with your Claude Code login token. This endpoint is not
@@ -25,13 +25,18 @@ documented by Anthropic and may change.
 
 ## macOS
 
-Native Swift app, no dependencies (macOS 14+, Xcode command line tools).
+Native Swift app, no dependencies (macOS 14+, Apple silicon). Build it from the sources (needs the
+Xcode command line tools):
 
 ```sh
 cd macos
 ./build.sh
 open ClaudeOverlay.app
 ```
+
+Or download `ClaudeOverlay.zip` from the latest release and unzip it. The app is not notarized, so
+macOS blocks a copy downloaded with a browser: clear the quarantine flag once with
+`xattr -dr com.apple.quarantine ClaudeOverlay.app`.
 
 The token is read from the macOS keychain: on first launch, allow access to
 `Claude Code-credentials`. The ✨ menu bar icon shows/hides the panel, toggles click-through and
@@ -120,6 +125,9 @@ sudo pacman -S python-gobject gtk3 gtk-layer-shell libayatana-appindicator
 python3 linux/claude_overlay.py
 ```
 
+Run it from a clone, or from `claude-overlay-linux.tar.gz` of the latest release, which holds the
+script and `clean-worktrees.sh`.
+
 The token is read from `~/.claude/.credentials.json`.
 
 - **X11**: the panel stays on top and on every workspace. Drag it to move it.
@@ -146,6 +154,39 @@ artifacts** and **Lancer un skill**, which work as on macOS (see above), with th
 (`10% · 69%`) and holds the same menu, plus show/hide. Ubuntu shows it out of the box; on stock GNOME,
 install the "AppIndicator and KStatusNotifierItem Support" extension. KDE shows the icon and the menu
 but not the text: the quotas are in its tooltip.
+
+## Updates
+
+Every push to `main` that changes `macos/`, `linux/` or `clean-worktrees.sh` runs
+`.github/workflows/release.yml`. It picks the next version, builds the macOS app, packs the Linux
+script, signs both archives and publishes them as a GitHub release `vX.Y.Z` with generated notes.
+The release creates the tag: no version is committed to the repository.
+
+`release/next-version.sh` picks the version from the commits since the last tag. It raises the
+patch number when every commit starts with `fix:` or with a type that adds no feature (`chore:`,
+`docs:`, `ci:`, `test:`, `refactor:`, `style:`, `perf:`, `build:`), and the minor number otherwise.
+Merge commits are ignored. For any other version, such as a new major, run the workflow by hand
+from the Actions tab and type the version.
+
+The app compares its version with the latest release and, after you confirm, downloads the archive
+for its platform. It installs it only when the archive's Ed25519 signature matches the public key
+built into the app and the archive holds the announced version. The macOS app replaces its own
+bundle, wherever it is. The Linux script replaces itself and `clean-worktrees.sh`, so in a clone
+those two files change in your working copy.
+
+A build from the sources has the version `dev`: it does not check at launch, and the menu item
+offers the latest release.
+
+While this repository is private, the release API needs a GitHub token. When the anonymous request
+is refused, the app asks git for the credential it stores for `https://github.com`
+(`git credential fill`) and sends it to `api.github.com` only. Without one, the update fails with a
+message.
+
+To publish releases from a fork, create your own key pair with `swift release/sign.swift keygen`,
+put the public key in `updatePublicKey` (`macos/main.swift`) and `UPDATE_PUBLIC_KEY`
+(`linux/claude_overlay.py`), set `updateRepo` / `UPDATE_REPO`, and save the private key as the
+`RELEASE_SIGNING_KEY` Actions secret. `release/package.sh 1.2.3` builds the same files locally in
+`dist/`.
 
 ## Debug
 

@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos:
+    name: Build macOS
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the scripts
+        run: |
+          zsh -n macos/build.sh
+          zsh -n release/package.sh
+          zsh -n release/next-version.sh
+          bash -n clean-worktrees.sh
+      - name: Build the app
+        run: ./macos/build.sh
+      - name: Check the bundle
+        run: |
+          codesign --verify --deep --strict macos/ClaudeOverlay.app
+          test -x macos/ClaudeOverlay.app/Contents/MacOS/ClaudeOverlay
+      - name: Check the signing tool
+        run: swiftc -typecheck release/sign.swift
+
+  linux:
+    name: Build Linux
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile the script
+        run: python3 -m py_compile linux/claude_overlay.py
+      - name: Check the release stamp
+        run: test "$(grep -c '^VERSION = "dev"$' linux/claude_overlay.py)" = 1
