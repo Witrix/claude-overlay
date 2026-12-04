@@ -666,7 +666,7 @@ def run_gui(smoke=False):
                             if not pane:
                                 return ("herdr", created.stderr or created.stdout)
                             script = write_script(session_script(r))
-                            ran = subprocess.run(["herdr", "pane", "run", pane, f'{powershell()} -ExecutionPolicy Bypass -File "{script}"'], **hidden)
+                            ran = subprocess.run(["herdr", "pane", "run", pane, f'"{powershell()}" -ExecutionPolicy Bypass -File "{script}"'], **hidden)
                             if ran.returncode:
                                 return ("herdr", ran.stderr or ran.stdout)
                             continue
