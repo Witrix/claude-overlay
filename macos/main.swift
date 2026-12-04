@@ -920,26 +920,35 @@ struct CaffeinateRow: View {
     }
 }
 
+struct SessionHeader: View {
+    let s: SessionRow
+    let now: Date
+    let onStop: (SessionRow) -> Void
+    var body: some View {
+        HStack(spacing: 6) {
+            PulseDot(color: statusColor(s.status), pulsing: s.status == "busy")
+            Text(s.project).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+            Text(statusLabel(s.status)).font(.system(size: 10)).foregroundStyle(statusColor(s.status))
+            Spacer()
+            Text(fmtTokens(s.tokens5h)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+            Text(fmtAge(s.updated, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+            Button { onStop(s) } label: {
+                Image(systemName: "stop.circle").font(.system(size: 12))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Arrêter cette session")
+        }
+    }
+}
+
 struct SessionView: View {
     let s: SessionRow
     let now: Date
     let onStop: (SessionRow) -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                PulseDot(color: statusColor(s.status), pulsing: s.status == "busy")
-                Text(s.project).font(.system(size: 12, weight: .semibold))
-                Text(statusLabel(s.status)).font(.system(size: 10)).foregroundStyle(statusColor(s.status))
-                Spacer()
-                Text(fmtTokens(s.tokens5h)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
-                Text(fmtAge(s.updated, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
-                Button { onStop(s) } label: {
-                    Image(systemName: "stop.circle").font(.system(size: 12))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help("Arrêter cette session")
-            }
+            SessionHeader(s: s, now: now, onStop: onStop)
             if !s.title.isEmpty {
                 Text(s.title).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -972,6 +981,22 @@ struct SessionView: View {
     }
 }
 
+let compactSessions = 3
+
+struct SessionLine: View {
+    let s: SessionRow
+    let now: Date
+    let onStop: (SessionRow) -> Void
+    var body: some View {
+        SessionHeader(s: s, now: now, onStop: onStop)
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06)))
+            .contentShape(Rectangle())
+            .onTapGesture { focusSession(s) }
+            .help(s.title.isEmpty ? "Cliquer pour afficher la fenêtre de cette session" : s.title)
+    }
+}
+
 struct OverlayView: View {
     @ObservedObject var store: Store
     var body: some View {
@@ -992,13 +1017,39 @@ struct OverlayView: View {
                 Text("5h \(fmtTokens(store.tokens5h)) · jour \(fmtTokens(store.tokensToday))")
                     .font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
                 Button { (NSApp.delegate as? AppDelegate)?.showMenu() } label: {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 11, weight: .bold))
+                    Image(systemName: "ellipsis.circle").font(.system(size: 12, weight: .bold))
+                        .frame(width: 24, height: 24).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help("Menu")
                 Button { store.collapsed.toggle() } label: {
-                    Image(systemName: store.collapsed ? "chevron.down" : "chevron.up").font(.system(size: 10, weight: .bold))
+                    Image(systemName: store.collapsed ? "chevron.down" : "chevron.up").font(.system(size: 12, weight: .bold))
+                        .frame(width: 28, height: 24).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(store.collapsed ? "Déplier" : "Réduire")
+            }
+            .padding(.vertical, -4)
+            .padding(.trailing, -6)
+            if store.collapsed, !store.sessions.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(store.sessions.prefix(compactSessions)) {
+                        SessionLine(s: $0, now: store.now, onStop: { store.stopSession?($0) })
+                    }
+                }
+                if store.sessions.count > compactSessions {
+                    let more = store.sessions.count - compactSessions
+                    Button { store.collapsed = false } label: {
+                        Text("+ \(more) session\(more > 1 ? "s" : "")")
+                            .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Capsule().fill(Color.white.opacity(0.06)))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Déplier pour voir toutes les sessions")
+                    .frame(maxWidth: .infinity)
+                }
             }
             if !store.collapsed {
                 if let err = store.quotaError {

@@ -41,6 +41,7 @@ OTHER_FOLDER = "Autre dossier…"
 BG, CARD, BORDER, TROUGH = "#18181c", "#27272b", "#3a3a40", "#3a3a3f"
 FG, DIM = "#eeeeee", "#9a9aa0"
 GREEN, GREY, ORANGE, BLUE, RED = "#34c759", "#8e8e93", "#ff9f0a", "#0a84ff", "#ff453a"
+COMPACT_SESSIONS = 3
 AWAKE_BG = "#55391a"
 ES_CONTINUOUS, ES_DISPLAY_REQUIRED = 0x80000000, 0x00000002
 LEVEL_COLORS = {"low": GREEN, "mid": ORANGE, "high": RED}
@@ -755,6 +756,11 @@ def run_gui(smoke=False):
             b.bind("<ButtonPress-1>", press)
             return b
 
+        def toggle_button(self, parent, collapsed):
+            b = self.button(parent, "▾" if collapsed else "▴", self.toggle_collapsed)
+            b.configure(font=self.fonts["title"], padx=self.px(9), pady=self.px(2))
+            return b
+
         def row(self, parent, left=(), right=()):
             line = tk.Frame(parent, bg=parent["bg"])
             for make in left:
@@ -783,10 +789,21 @@ def run_gui(smoke=False):
                 left.append(lambda p: L(p, "☕", "label", ORANGE))
             totals = f"5h {core.fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {core.fmt_tokens(self.ledger.total(start_of_day))}"
             self.row(body, left, [
-                lambda p: self.button(p, "▾" if collapsed else "▴", self.toggle_collapsed),
+                lambda p: self.toggle_button(p, collapsed),
                 lambda p: self.button(p, "⋯", self.popup_menu),
                 lambda p: L(p, totals, "small", DIM),
             ])
+
+            if collapsed and self.sessions:
+                for s in self.sessions[:COMPACT_SESSIONS]:
+                    line = tk.Frame(body, bg=CARD, padx=self.px(8), pady=self.px(4))
+                    self.session_line(line, s, now)
+                    line.pack(fill="x", pady=(self.px(6), 0))
+                if len(self.sessions) > COMPACT_SESSIONS:
+                    extra = len(self.sessions) - COMPACT_SESSIONS
+                    more = self.button(body, f"+ {extra} session{'s' if extra > 1 else ''}", self.toggle_collapsed)
+                    more.configure(bg=CARD, fg=DIM, padx=self.px(8), pady=self.px(3))
+                    more.pack(pady=(self.px(6), 0))
 
             if not collapsed:
                 if self.quota_error:
@@ -818,12 +835,10 @@ def run_gui(smoke=False):
                 self.body.destroy()
             self.body = body
 
-        def session_card(self, parent, s, now):
+        def session_line(self, parent, s, now):
             L = self.label
-            card = tk.Frame(parent, bg=CARD, padx=self.px(8), pady=self.px(8))
-            inner = self.width - self.px(16)
             color = {"busy": GREEN, "idle": GREY}.get(s["status"], ORANGE)
-            self.row(card, [
+            return self.row(parent, [
                 lambda p: L(p, "●", "small", color),
                 lambda p: L(p, s["project"], "bold", width=self.px(150)),
                 lambda p: L(p, core.STATUS_LABELS.get(s["status"], s["status"]), "small", color),
@@ -832,6 +847,12 @@ def run_gui(smoke=False):
                 lambda p: L(p, core.fmt_age(s["updated"], now), "small", DIM),
                 lambda p: L(p, core.fmt_tokens(s["tokens5h"]), "small", DIM),
             ])
+
+        def session_card(self, parent, s, now):
+            L = self.label
+            card = tk.Frame(parent, bg=CARD, padx=self.px(8), pady=self.px(8))
+            inner = self.width - self.px(16)
+            self.session_line(card, s, now)
             if s["title"]:
                 L(card, s["title"], "label", DIM, inner).pack(fill="x", pady=(self.px(3), 0))
             if s["activity"]:

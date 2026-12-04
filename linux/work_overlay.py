@@ -761,6 +761,7 @@ def quota_level(p):
 
 
 STATUS_LABELS = {"busy": "travaille", "idle": "en attente"}
+COMPACT_SESSIONS = 3
 
 
 def dump():
@@ -845,6 +846,9 @@ window { background-color: transparent; }
 .dot-agent { color: #0a84ff; }
 .warn { color: #ff9f0a; font-size: 10px; }
 .flat { background: none; border: none; box-shadow: none; padding: 0 4px; color: #eee; min-height: 0; min-width: 0; }
+.toggle { font-size: 14px; padding: 2px 9px; }
+.chip { background-color: rgba(255, 255, 255, 0.06); border-radius: 8px; padding: 4px 8px; }
+.stop { font-size: 8px; padding: 0 2px; }
 .pill { background: rgba(255, 255, 255, 0.08); border: none; box-shadow: none; border-radius: 12px; padding: 3px 10px;
   color: #eee; font-size: 11px; min-height: 0; }
 .pill-on { background: rgba(255, 159, 10, 0.3); color: #ff9f0a; }
@@ -1473,11 +1477,29 @@ def run_gui():
                 header.pack_start(self.label("☕", "warn", ellipsize=False), False, False, 0)
             toggle = Gtk.Button(label="▴" if not collapsed else "▾")
             toggle.get_style_context().add_class("flat")
+            toggle.get_style_context().add_class("toggle")
+            toggle.set_tooltip_text("Déplier" if collapsed else "Réduire")
             toggle.connect("clicked", self.toggle_collapsed)
             header.pack_end(toggle, False, False, 0)
             totals = f"5h {fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {fmt_tokens(self.ledger.total(start_of_day))}"
             header.pack_end(self.label(totals, "small", "dim", ellipsize=False), False, False, 0)
             self.root.pack_start(header, False, False, 0)
+
+            if collapsed and self.sessions:
+                for s in self.sessions[:COMPACT_SESSIONS]:
+                    line = self.session_line(s, now)
+                    line.get_style_context().add_class("chip")
+                    if s["title"]:
+                        line.set_tooltip_text(s["title"])
+                    self.root.pack_start(line, False, False, 0)
+                if len(self.sessions) > COMPACT_SESSIONS:
+                    extra = len(self.sessions) - COMPACT_SESSIONS
+                    more = Gtk.Button(label=f"+ {extra} session{'s' if extra > 1 else ''}")
+                    more.get_style_context().add_class("pill")
+                    more.set_halign(Gtk.Align.CENTER)
+                    more.set_tooltip_text("Déplier pour voir toutes les sessions")
+                    more.connect("clicked", self.toggle_collapsed)
+                    self.root.pack_start(more, False, False, 0)
 
             if not collapsed:
                 if self.quota_error:
@@ -1515,9 +1537,7 @@ def run_gui():
             _, natural = self.win.get_preferred_size()
             self.win.resize(max(natural.width, 1), max(natural.height, 1))
 
-        def session_card(self, s, now):
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            card.get_style_context().add_class("card")
+        def session_line(self, s, now):
             status_cls = {"busy": "dot-busy", "idle": "dot-idle"}.get(s["status"], "dot-other")
             line = Gtk.Box(spacing=6)
             line.pack_start(self.dot(status_cls), False, False, 0)
@@ -1525,12 +1545,19 @@ def run_gui():
             line.pack_start(self.label(STATUS_LABELS.get(s["status"], s["status"]), "small", status_cls, ellipsize=False), False, False, 0)
             stop = Gtk.Button(label="■")
             stop.get_style_context().add_class("flat")
+            stop.get_style_context().add_class("stop")
+            stop.set_valign(Gtk.Align.CENTER)
             stop.set_tooltip_text("Arrêter cette session")
             stop.connect("clicked", lambda *_: self.confirm_stop(s))
             line.pack_end(stop, False, False, 0)
             line.pack_end(self.label(fmt_age(s["updated"], now), "small", "dim", ellipsize=False), False, False, 0)
             line.pack_end(self.label(fmt_tokens(s["tokens5h"]), "small", "dim", ellipsize=False), False, False, 0)
-            card.pack_start(line, False, False, 0)
+            return line
+
+        def session_card(self, s, now):
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            card.get_style_context().add_class("card")
+            card.pack_start(self.session_line(s, now), False, False, 0)
             if s["title"]:
                 card.pack_start(self.label(s["title"], "label", "dim"), False, False, 0)
             if s["activity"]:
