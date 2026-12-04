@@ -798,7 +798,7 @@ def dump():
     assert not routine_due(morning, friday, "2026-12-04") and not routine_due(morning, datetime(2026, 12, 4, 7, 59), None)
     assert not routine_due(morning, saturday, None) and routine_due({**morning, "days": []}, saturday, None)
     assert not routine_due({**morning, "at": ""}, friday, None)
-    assert claude_script(morning["cwd"], morning["prompt"]) == f"#!/bin/bash\ncd {os.path.expanduser('~/git')} || exit 1\nclaude /morning-recap\n"
+    assert claude_script(morning["cwd"], morning["prompt"]) == f"#!/bin/bash\ncd {shlex.quote(os.path.expanduser('~/git'))} || exit 1\nclaude /morning-recap\n"
     assert claude_script("/r", "x", model_flags({"model": "sonnet"})) == "#!/bin/bash\ncd /r || exit 1\nclaude x --model sonnet\n"
     assert permission_flag({"permission_mode": "auto"}) == " --permission-mode auto" and permission_flag({}) == ""
     assert choices_command({"cwd": "/r", "prompt": "it's", "allowed_tools": ["mcp__x"], "model": "haiku", "effort": "low"}) == (
