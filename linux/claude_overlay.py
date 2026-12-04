@@ -34,7 +34,7 @@ PLACEHOLDER_QUOTAS = [
     {"id": "five_hour", "label": "Session 5 h", "pct": -1, "resets_at": None},
     {"id": "seven_day", "label": "Semaine", "pct": -1, "resets_at": None},
 ]
-QUOTA_ORDER = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
+QUOTA_ORDER = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_fable"]
 
 
 def parse_date(s):
@@ -459,6 +459,17 @@ class QuotaFetcher:
                 "pct": float(v["utilization"]),
                 "resets_at": parse_date(v.get("resets_at")),
             })
+        for lim in o.get("limits") or []:
+            if not isinstance(lim, dict) or lim.get("kind") != "weekly_scoped":
+                continue
+            name = ((lim.get("scope") or {}).get("model") or {}).get("display_name")
+            pct = lim.get("percent_precise", lim.get("percent"))
+            if not name or not isinstance(pct, (int, float)):
+                continue
+            rid = "seven_day_" + name.lower()
+            if any(r["id"] == rid for r in rows):
+                continue
+            rows.append({"id": rid, "label": f"Semaine {name}", "pct": float(pct), "resets_at": parse_date(lim.get("resets_at"))})
         rows.sort(key=lambda r: (QUOTA_ORDER.index(r["id"]) if r["id"] in QUOTA_ORDER else 99, r["id"]))
         return rows, None, None
 

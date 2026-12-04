@@ -357,12 +357,20 @@ final class QuotaFetcher {
             }
             let labels = ["five_hour": "Session 5 h", "seven_day": "Semaine", "seven_day_opus": "Semaine Opus",
                           "seven_day_sonnet": "Semaine Sonnet", "seven_day_oauth_apps": "Semaine apps"]
-            let order = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet"]
+            let order = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_fable"]
             var rows: [QuotaRow] = []
             for (k, v) in o {
                 guard let d = v as? [String: Any], let u = d["utilization"] as? NSNumber else { continue }
                 rows.append(QuotaRow(id: k, label: labels[k] ?? k.replacingOccurrences(of: "_", with: " "),
                                      pct: u.doubleValue, resetsAt: parseDate(d["resets_at"])))
+            }
+            for l in o["limits"] as? [[String: Any]] ?? [] {
+                guard l["kind"] as? String == "weekly_scoped",
+                      let name = ((l["scope"] as? [String: Any])?["model"] as? [String: Any])?["display_name"] as? String,
+                      let p = (l["percent_precise"] ?? l["percent"]) as? NSNumber else { continue }
+                let id = "seven_day_" + name.lowercased()
+                if rows.contains(where: { $0.id == id }) { continue }
+                rows.append(QuotaRow(id: id, label: "Semaine \(name)", pct: p.doubleValue, resetsAt: parseDate(l["resets_at"])))
             }
             rows.sort { (order.firstIndex(of: $0.id) ?? 99, $0.id) < (order.firstIndex(of: $1.id) ?? 99, $1.id) }
             done(rows, nil, nil)
