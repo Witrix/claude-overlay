@@ -23,6 +23,7 @@ WIN = sys.platform == "win32"
 _spec = importlib.util.spec_from_file_location("work_overlay_core", REPO_DIR / "linux" / "work_overlay.py")
 core = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(core)
+tr = core.tr
 
 CONFIG_FILE = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "work-overlay" / "config.json"
 core.CONFIG_FILE = CONFIG_FILE
@@ -36,7 +37,6 @@ core.UPDATE_FILES = {
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "WorkOverlay"
-OTHER_FOLDER = "Autre dossier…"
 
 BG, CARD, BORDER, TROUGH = "#18181c", "#27272b", "#3a3a40", "#3a3a3f"
 FG, DIM = "#eeeeee", "#9a9aa0"
@@ -291,6 +291,7 @@ def run_gui(smoke=False):
     class Overlay:
         def __init__(self):
             self.config = self.load_config()
+            core.set_language(self.config.get("language"))
             self.ledger = core.Ledger()
             self.scanner = core.SessionScanner()
             self.quotas = core.QuotaFetcher()
@@ -330,6 +331,7 @@ def run_gui(smoke=False):
             self.fonts = {
                 "title": tkfont.Font(family=family, size=10, weight="bold"),
                 "label": tkfont.Font(family=family, size=9),
+                "session": tkfont.Font(family=family, size=10),
                 "bold": tkfont.Font(family=family, size=9, weight="bold"),
                 "small": tkfont.Font(family=family, size=8),
             }
@@ -343,6 +345,8 @@ def run_gui(smoke=False):
                     print(f"tray: {e}", file=sys.stderr)
             self.autostart = tk.BooleanVar(value=WIN and autostart_enabled())
             self.click_through = tk.BooleanVar(value=bool(self.tray and self.config.get("click_through")))
+            self.language = tk.StringVar(value=self.config.get("language") or "")
+            self.menu = None
             self.build_menu()
 
             x, y = self.config.get("x"), self.config.get("y")
@@ -436,23 +440,45 @@ def run_gui(smoke=False):
                 self.save_config()
 
         def build_menu(self):
+            if self.menu:
+                self.menu.destroy()
             self.menu = tk.Menu(self.root, tearoff=0)
             self.arts_menu = tk.Menu(self.menu, tearoff=0)
             self.skills_menu = tk.Menu(self.menu, tearoff=0)
+            languages = tk.Menu(self.menu, tearoff=0)
+            for label, code in ((tr("Automatique (système)", "Automatic (system)"), ""), ("Français", "fr"), ("English", "en")):
+                # later, as the handler replaces this menu
+                languages.add_radiobutton(label=label, variable=self.language, value=code,
+                                          command=lambda: self.root.after(1, self.pick_language))
             if self.tray:
-                self.menu.add_command(label="Afficher / masquer", command=self.toggle_visible)
-                self.menu.add_checkbutton(label="Clics à travers", variable=self.click_through, command=self.toggle_click_through)
-            self.menu.add_command(label="Réduire / déplier", command=self.toggle_collapsed)
-            self.menu.add_command(label="Rafraîchir les quotas", command=self.refresh_quota)
-            self.menu.add_command(label="Vérifier les mises à jour", command=self.update_from_github)
+                self.menu.add_command(label=tr("Afficher / masquer", "Show / hide"), command=self.toggle_visible)
+                self.menu.add_checkbutton(label=tr("Clics à travers", "Click-through"), variable=self.click_through, command=self.toggle_click_through)
+            self.menu.add_command(label=tr("Réduire / déplier", "Collapse / expand"), command=self.toggle_collapsed)
+            self.menu.add_command(label=tr("Rafraîchir les quotas", "Refresh quotas"), command=self.refresh_quota)
+            self.menu.add_command(label=tr("Vérifier les mises à jour", "Check for updates"), command=self.update_from_github)
             if WIN:
-                self.menu.add_checkbutton(label="Lancer au démarrage", variable=self.autostart, command=self.toggle_autostart)
+                self.menu.add_checkbutton(label=tr("Lancer au démarrage", "Launch at startup"), variable=self.autostart, command=self.toggle_autostart)
+            self.menu.add_cascade(label=tr("Langue", "Language"), menu=languages)
             self.menu.add_separator()
-            self.menu.add_cascade(label="Derniers artifacts", menu=self.arts_menu)
-            self.menu.add_cascade(label="Lancer un skill", menu=self.skills_menu)
-            self.menu.add_command(label="Nettoyer les worktrees…", command=self.clean_worktrees)
+            self.menu.add_cascade(label=tr("Derniers artifacts", "Latest artifacts"), menu=self.arts_menu)
+            self.menu.add_cascade(label=tr("Lancer un skill", "Run a skill"), menu=self.skills_menu)
+            self.menu.add_command(label=tr("Nettoyer les worktrees…", "Clean up worktrees…"), command=self.clean_worktrees)
             self.menu.add_separator()
-            self.menu.add_command(label="Quitter", command=self.quit)
+            self.menu.add_command(label=tr("Quitter", "Quit"), command=self.quit)
+
+        def pick_language(self):
+            code = self.language.get()
+            if code:
+                self.config["language"] = code
+            else:
+                self.config.pop("language", None)
+            self.save_config()
+            core.set_language(code)
+            self.build_menu()
+            self.extras_state = None
+            self.fill_extras()
+            self.update_tray()
+            self.tick(reschedule=False)
 
         def popup_menu(self):
             if self.tray:
@@ -477,7 +503,7 @@ def run_gui(smoke=False):
             for label, url in arts:
                 self.arts_menu.add_command(label=self.clean(label), command=lambda url=url: webbrowser.open(url))
             if not arts:
-                self.arts_menu.add_command(label="Aucun artifact sur 30 jours", state="disabled")
+                self.arts_menu.add_command(label=tr("Aucun artifact sur 30 jours", "No artifact in the last 30 days"), state="disabled")
             for plugin, names in skills:
                 sub = tk.Menu(self.skills_menu, tearoff=0)
                 for name in names:
@@ -503,14 +529,14 @@ def run_gui(smoke=False):
                 widget.pack(fill="x", pady=(2, 8))
                 return widget
 
-            repo = field("Dépôt", ttk.Combobox(box, values=repos + [OTHER_FOLDER], state="readonly", width=64))
+            repo = field(tr("Dépôt", "Repository"), ttk.Combobox(box, values=repos + [tr("Autre dossier…", "Other folder…")], state="readonly", width=64))
             repo.current(0)
-            first = "Linear indisponible (linear_api_key dans config.json)" if self.linear is None else "Aucune tâche Linear"
-            linear = field("Tâche Linear", ttk.Combobox(
+            first = tr("Linear indisponible (linear_api_key dans config.json)", "Linear unavailable (linear_api_key in config.json)") if self.linear is None else tr("Aucune tâche Linear", "No Linear issue")
+            linear = field(tr("Tâche Linear", "Linear issue"), ttk.Combobox(
                 box, values=[first] + [f"{i['id']} — {core.shorten(i['title'], 50)}" for i in issues], state="readonly"))
             linear.current(0)
-            args = field("Arguments (optionnel)", ttk.Entry(box))
-            branch = field("Branche (vide = branche courante)", ttk.Entry(box))
+            args = field(tr("Arguments (optionnel)", "Arguments (optional)"), ttk.Entry(box))
+            branch = field(tr("Branche (vide = branche courante)", "Branch (empty = current branch)"), ttk.Entry(box))
 
             def linear_picked(_event):
                 if linear.current() > 0:
@@ -519,8 +545,8 @@ def run_gui(smoke=False):
 
             linear.bind("<<ComboboxSelected>>", linear_picked)
             worktree, push = tk.BooleanVar(value=True), tk.BooleanVar(value=False)
-            ttk.Checkbutton(box, text="Worktree séparé pour la branche (dossier <repo>-worktrees)", variable=worktree).pack(anchor="w")
-            ttk.Checkbutton(box, text="Pousser la branche quand Claude se termine", variable=push).pack(anchor="w")
+            ttk.Checkbutton(box, text=tr("Worktree séparé pour la branche (dossier <repo>-worktrees)", "Separate worktree for the branch (<repo>-worktrees folder)"), variable=worktree).pack(anchor="w")
+            ttk.Checkbutton(box, text=tr("Pousser la branche quand Claude se termine", "Push the branch when Claude finishes"), variable=push).pack(anchor="w")
             answer = {}
 
             def launch():
@@ -533,8 +559,8 @@ def run_gui(smoke=False):
 
             buttons = ttk.Frame(box)
             buttons.pack(fill="x", pady=(12, 0))
-            ttk.Button(buttons, text="Lancer", command=launch).pack(side="right")
-            ttk.Button(buttons, text="Annuler", command=dialog.destroy).pack(side="right", padx=(0, 8))
+            ttk.Button(buttons, text=tr("Lancer", "Run"), command=launch).pack(side="right")
+            ttk.Button(buttons, text=tr("Annuler", "Cancel"), command=dialog.destroy).pack(side="right", padx=(0, 8))
             dialog.bind("<Return>", lambda _e: launch())
             dialog.bind("<Escape>", lambda _e: dialog.destroy())
             dialog.update_idletasks()
@@ -546,12 +572,12 @@ def run_gui(smoke=False):
                 return
             path, b = answer["path"], answer["branch"]
             if path is None:
-                path = filedialog.askdirectory(parent=self.root, title="Dossier du dépôt")
+                path = filedialog.askdirectory(parent=self.root, title=tr("Dossier du dépôt", "Repository folder"))
                 if not path:
                     return
                 path = os.path.normpath(path)
             if b and not core.valid_branch(b):
-                messagebox.showerror("Nom de branche invalide", b, parent=self.root)
+                messagebox.showerror(tr("Nom de branche invalide", "Invalid branch name"), b, parent=self.root)
                 return
             self.config["skill_repo"] = path
             self.save_config()
@@ -559,7 +585,8 @@ def run_gui(smoke=False):
 
         def run_in_terminal(self, text):
             if not WIN:
-                messagebox.showerror("Indisponible", "Le lancement dans un terminal n'existe que sous Windows.", parent=self.root)
+                messagebox.showerror(tr("Indisponible", "Unavailable"),
+                                     tr("Le lancement dans un terminal n'existe que sous Windows.", "Running in a terminal only exists on Windows."), parent=self.root)
                 return
             fd, script = tempfile.mkstemp(prefix="work-overlay-", suffix=".ps1")
             # the BOM makes Windows PowerShell 5.1 read the file as UTF-8
@@ -572,11 +599,13 @@ def run_gui(smoke=False):
         def clean_worktrees(self):
             bash = git_bash() if WIN else None
             if not bash:
-                messagebox.showerror("Git Bash introuvable", "Le nettoyage des worktrees utilise bash, fourni par Git for Windows.", parent=self.root)
+                messagebox.showerror(tr("Git Bash introuvable", "Git Bash not found"),
+                                     tr("Le nettoyage des worktrees utilise bash, fourni par Git for Windows.",
+                                        "Cleaning up worktrees uses bash, which comes with Git for Windows."), parent=self.root)
                 return
             repos = sorted(set(recent_projects() + [r for r in [self.config.get("skill_repo")] if r]))
             paths = [Path(p).as_posix() for p in [REPO_DIR / "clean-worktrees.sh", *repos]]
-            subprocess.Popen([bash, "-c", 'bash "$@"; read -r -p "Entrée pour fermer "', "_", *paths],
+            subprocess.Popen([bash, "-c", 'bash "$@"; read -r -p "$0"', tr("Entrée pour fermer ", "Press Enter to close "), *paths],
                              creationflags=subprocess.CREATE_NEW_CONSOLE)
 
         def toggle_visible(self):
@@ -593,7 +622,7 @@ def run_gui(smoke=False):
             try:
                 set_autostart(self.autostart.get())
             except OSError as e:
-                messagebox.showerror("Lancer au démarrage", str(e), parent=self.root)
+                messagebox.showerror(tr("Lancer au démarrage", "Launch at startup"), str(e), parent=self.root)
             self.autostart.set(autostart_enabled())
 
         def toggle_collapsed(self):
@@ -610,8 +639,8 @@ def run_gui(smoke=False):
 
         def confirm_stop(self, s):
             if not messagebox.askokcancel(
-                    f"Arrêter la session {s['project']} ?",
-                    f"Le processus Claude Code (pid {s['pid']}) et ses agents seront arrêtés.",
+                    tr(f"Arrêter la session {s['project']} ?", f"Stop the {s['project']} session?"),
+                    tr(f"Le processus Claude Code (pid {s['pid']}) et ses agents seront arrêtés.", f"The Claude Code process (pid {s['pid']}) and its agents will be stopped."),
                     icon="warning", parent=self.root):
                 return
             try:
@@ -624,7 +653,7 @@ def run_gui(smoke=False):
                 else:
                     os.kill(s["pid"], signal.SIGTERM)
             except OSError as e:
-                messagebox.showerror("Impossible d'arrêter la session", str(e), parent=self.root)
+                messagebox.showerror(tr("Impossible d'arrêter la session", "Could not stop the session"), str(e), parent=self.root)
             self.tick(reschedule=False)
 
         def in_thread(self, work, done):
@@ -649,15 +678,16 @@ def run_gui(smoke=False):
             self.updating = False
             if release is None:
                 if not silent:
-                    messagebox.showerror("Échec de la mise à jour", error, parent=self.root)
+                    messagebox.showerror(tr("Échec de la mise à jour", "Update failed"), error, parent=self.root)
                 return
             if not core.is_newer(release["version"], core.VERSION):
                 if not silent:
-                    messagebox.showinfo("Déjà à jour", f"Version {core.VERSION}.", parent=self.root)
+                    messagebox.showinfo(tr("Déjà à jour", "Already up to date"), f"Version {core.VERSION}.", parent=self.root)
                 return
             if not messagebox.askokcancel(
-                    f"Version {release['version']} disponible",
-                    f"Version actuelle : {core.VERSION}\n\n{release['notes'][:1500]}\n\nL'overlay sera téléchargé, vérifié puis relancé.",
+                    tr(f"Version {release['version']} disponible", f"Version {release['version']} available"),
+                    tr(f"Version actuelle : {core.VERSION}", f"Current version: {core.VERSION}") + f"\n\n{release['notes'][:1500]}\n\n"
+                    + tr("L'overlay sera téléchargé, vérifié puis relancé.", "The overlay will be downloaded, verified, then relaunched."),
                     parent=self.root):
                 return
             self.updating = True
@@ -666,7 +696,7 @@ def run_gui(smoke=False):
         def update_installed(self, error):
             self.updating = False
             if error:
-                messagebox.showerror("Échec de la mise à jour", error, parent=self.root)
+                messagebox.showerror(tr("Échec de la mise à jour", "Update failed"), error, parent=self.root)
                 return
             subprocess.Popen([sys.executable, *sys.argv])
             self.quit()
@@ -721,14 +751,16 @@ def run_gui(smoke=False):
             if self.tray and self.quota_steps is not None:
                 for q in rows:
                     if steps[q["id"]] > self.quota_steps.get(q["id"], 0):
-                        self.tray.notify(f"Quota Claude : {q['label']}", f"{q['pct']:.0f} % utilisés {core.fmt_reset(q['resets_at'], now)}")
+                        label = core.quota_label(q)
+                        self.tray.notify(tr(f"Quota Claude : {label}", f"Claude quota: {label}"),
+                                         f"{q['pct']:.0f} % {tr('utilisés', 'used')} {core.fmt_reset(q['resets_at'], now)}")
             self.quota_steps = steps
 
         def update_tray(self):
             if not self.tray:
                 return
             now = time.time()
-            lines = [f"{q['label']} : {q['pct']:.0f} % {core.fmt_reset(q['resets_at'], now)}" for q in self.quota_rows]
+            lines = [f"{core.quota_label(q)}{tr(' :', ':')} {q['pct']:.0f} % {core.fmt_reset(q['resets_at'], now)}" for q in self.quota_rows]
             self.tray.set_tip("\n".join(lines) or "Work overlay")
 
         def extras_done(self, artifacts, issues):
@@ -809,11 +841,11 @@ def run_gui(smoke=False):
             left = [lambda p: L(p, "●", "small", GREEN if busy else GREY), lambda p: L(p, "Claude", "title")]
             if collapsed and self.quota_rows:
                 left.append(lambda p: L(p, f"{self.quota_rows[0]['pct']:.0f} %", "bold"))
-                left.append(lambda p: L(p, f"· {len(busy)} actives", "label", DIM))
+                left.append(lambda p: L(p, f"· {len(busy)} {tr('actives', 'active')}", "label", DIM))
             if collapsed and self.awake:
                 left.append(lambda p: L(p, "☕", "label", ORANGE))
             totals = "" if self.loading else (
-                f"5h {core.fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {core.fmt_tokens(self.ledger.total(start_of_day))}")
+                f"5h {core.fmt_tokens(self.ledger.total(now - 5 * 3600))} · {tr('jour', 'day')} {core.fmt_tokens(self.ledger.total(start_of_day))}")
             self.row(body, left, [
                 lambda p: self.toggle_button(p, collapsed),
                 lambda p: self.button(p, "⋯", self.popup_menu),
@@ -821,7 +853,7 @@ def run_gui(smoke=False):
             ])
 
             if collapsed and self.loading:
-                L(body, self.loading_text("Chargement des sessions"), "label", DIM).pack(pady=(self.px(6), 0))
+                L(body, self.loading_text(tr("Chargement des sessions", "Loading sessions")), "label", DIM).pack(pady=(self.px(6), 0))
             if collapsed and self.sessions:
                 for s in self.sessions[:COMPACT_SESSIONS]:
                     line = tk.Frame(body, bg=CARD, padx=self.px(8), pady=self.px(4))
@@ -835,13 +867,14 @@ def run_gui(smoke=False):
 
             if not collapsed:
                 if self.quota_error:
-                    prefix = f"Quota d'il y a {core.fmt_age(self.quota_updated, now)}" if self.quota_updated else "Quota indisponible"
+                    age = core.fmt_age(self.quota_updated, now) if self.quota_updated else ""
+                    prefix = tr(f"Quota d'il y a {age}", f"Quota from {age} ago") if age else tr("Quota indisponible", "Quota unavailable")
                     L(body, f"{prefix} · {self.quota_error}", "small", ORANGE, self.width).pack(fill="x", pady=(self.px(6), 0))
                 for q in self.quota_rows or core.PLACEHOLDER_QUOTAS:
                     box = tk.Frame(body, bg=BG)
                     pct_text = "– %" if q["pct"] < 0 else f"{q['pct']:.0f} %"
-                    reset_text = self.loading_text("Chargement") if q["pct"] < 0 and self.quota_loading else core.fmt_reset(q["resets_at"], now)
-                    self.row(box, [lambda p: L(p, q["label"], "bold")], [
+                    reset_text = self.loading_text(tr("Chargement", "Loading")) if q["pct"] < 0 and self.quota_loading else core.fmt_reset(q["resets_at"], now)
+                    self.row(box, [lambda p: L(p, core.quota_label(q), "bold")], [
                         lambda p: L(p, reset_text, "small", DIM),
                         lambda p: L(p, pct_text, "bold"),
                     ])
@@ -851,13 +884,14 @@ def run_gui(smoke=False):
                     if fraction:
                         tk.Frame(trough, bg=LEVEL_COLORS[core.quota_level(q["pct"])]).place(relwidth=fraction, relheight=1)
                     box.pack(fill="x", pady=(self.px(8), 0))
-                pill = self.button(body, "☕ Écran maintenu allumé" if self.awake else "☕ Garder l'écran allumé", self.toggle_awake)
+                pill = self.button(body, "☕ " + (tr("Écran maintenu allumé", "Screen kept on") if self.awake else tr("Garder l'écran allumé", "Keep the screen on")),
+                                   self.toggle_awake)
                 pill.configure(bg=AWAKE_BG if self.awake else CARD, fg=ORANGE if self.awake else FG, padx=self.px(10), pady=self.px(3))
                 pill.pack(pady=(self.px(8), 0))
                 if self.loading:
-                    L(body, self.loading_text("Chargement des sessions"), "label", DIM).pack(pady=(self.px(8), 0))
+                    L(body, self.loading_text(tr("Chargement des sessions", "Loading sessions")), "label", DIM).pack(pady=(self.px(8), 0))
                 elif not self.sessions:
-                    L(body, "Aucune session Claude ouverte", "label", DIM).pack(fill="x", pady=(self.px(8), 0))
+                    L(body, tr("Aucune session Claude ouverte", "No Claude session open"), "label", DIM).pack(pady=(self.px(8), 0))
                 for s in self.sessions:
                     self.session_card(body, s, now).pack(fill="x", pady=(self.px(8), 0))
 
@@ -872,7 +906,7 @@ def run_gui(smoke=False):
             return self.row(parent, [
                 lambda p: L(p, "●", "small", color),
                 lambda p: L(p, s["project"], "bold", width=self.px(150)),
-                lambda p: L(p, core.STATUS_LABELS.get(s["status"], s["status"]), "small", color),
+                lambda p: L(p, core.status_label(s["status"]), "small", color),
             ], [
                 lambda p: self.button(p, "■", lambda: self.confirm_stop(s)),
                 lambda p: L(p, core.fmt_age(s["updated"], now), "small", DIM),
@@ -884,10 +918,20 @@ def run_gui(smoke=False):
             card = tk.Frame(parent, bg=CARD, padx=self.px(8), pady=self.px(8))
             inner = self.width - self.px(16)
             self.session_line(card, s, now)
+            g = s["git"]
+            if g:
+                parts = [lambda p: L(p, "⎇ " + g["branch"], "small", DIM, inner - self.px(150))]
+                if g["files"]:
+                    parts.append(lambda p: L(p, "· " + core.fmt_files(g["files"]), "small", DIM))
+                if g["added"]:
+                    parts.append(lambda p: L(p, f"+{g['added']}", "small", GREEN))
+                if g["removed"]:
+                    parts.append(lambda p: L(p, f"−{g['removed']}", "small", RED))
+                self.row(card, parts).pack_configure(pady=(self.px(3), 0))
             if s["title"]:
-                L(card, s["title"], "label", DIM, inner).pack(fill="x", pady=(self.px(3), 0))
+                L(card, s["title"], "session", FG, inner).pack(fill="x", pady=(self.px(3), 0))
             if s["activity"]:
-                L(card, s["activity"], "label", FG, inner).pack(fill="x", pady=(self.px(3), 0))
+                L(card, s["activity"], "label", DIM, inner).pack(fill="x", pady=(self.px(3), 0))
             for a in s["agents"]:
                 line = tk.Frame(card, bg=CARD)
                 L(line, "↳", "label", DIM).pack(side="left", anchor="n", padx=(self.px(6), self.px(5)))

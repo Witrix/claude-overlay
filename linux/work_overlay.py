@@ -31,19 +31,45 @@ UPDATE_FILES = {"linux/work_overlay.py": Path(__file__).resolve(), "clean-worktr
 AUTOSTART_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart" / "work-overlay.desktop"
 CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "work-overlay" / "config.json"
 
-QUOTA_LABELS = {
-    "five_hour": "Session 5 h",
-    "seven_day": "Semaine",
-    "seven_day_opus": "Semaine Opus",
-    "seven_day_sonnet": "Semaine Sonnet",
-    "seven_day_oauth_apps": "Semaine apps",
-}
 QUOTA_INTERVAL = 300
 PLACEHOLDER_QUOTAS = [
-    {"id": "five_hour", "label": "Session 5 h", "pct": -1, "resets_at": None},
-    {"id": "seven_day", "label": "Semaine", "pct": -1, "resets_at": None},
+    {"id": "five_hour", "label": "", "pct": -1, "resets_at": None},
+    {"id": "seven_day", "label": "", "pct": -1, "resets_at": None},
 ]
 QUOTA_ORDER = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_fable"]
+LANGUAGE = "fr"
+
+
+def system_language():
+    if sys.platform == "win32":
+        import ctypes
+
+        return "fr" if ctypes.windll.kernel32.GetUserDefaultUILanguage() & 0x3FF == 0x0C else "en"
+    name = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
+    return "fr" if name.lower().startswith("fr") else "en"
+
+
+def set_language(choice):
+    """`choice` is "fr", "en", or anything else to follow the system."""
+    global LANGUAGE
+    LANGUAGE = choice if choice in ("fr", "en") else system_language()
+
+
+def tr(fr, en):
+    return en if LANGUAGE == "en" else fr
+
+
+def quota_label(q):
+    if q["id"] == "five_hour":
+        return tr("Session 5 h", "5 h session")
+    if q["id"] == "seven_day":
+        return tr("Semaine", "Week")
+    if q["id"] == "seven_day_oauth_apps":
+        return tr("Semaine apps", "Apps week")
+    if q["id"].startswith("seven_day_"):
+        model = q["id"][len("seven_day_"):].replace("_", " ").title()
+        return tr(f"Semaine {model}", f"{model} week")
+    return q["label"]
 
 
 def is_newer(candidate, current):
@@ -121,10 +147,10 @@ def latest_release():
         tag = None
     if not isinstance(tag, str):
         if status == 0:
-            return None, "GitHub est injoignable."
+            return None, tr("GitHub est injoignable.", "GitHub is unreachable.")
         if status == 404:
-            return None, "Aucune release publiée."
-        return None, f"GitHub a répondu HTTP {status}."
+            return None, tr("Aucune release publiée.", "No release published.")
+        return None, tr(f"GitHub a répondu HTTP {status}.", f"GitHub answered HTTP {status}.")
     assets = {a["name"]: a["url"] for a in o.get("assets") or [] if isinstance(a.get("name"), str) and isinstance(a.get("url"), str)}
     return {"version": tag[1:] if tag.startswith("v") else tag, "notes": o.get("body") or "", "assets": assets}, ""
 
@@ -132,24 +158,24 @@ def latest_release():
 def install_release(release):
     assets = release["assets"]
     if UPDATE_ARCHIVE not in assets or UPDATE_ARCHIVE + ".sig" not in assets:
-        return f"La release ne contient pas {UPDATE_ARCHIVE} et sa signature."
+        return tr(f"La release ne contient pas {UPDATE_ARCHIVE} et sa signature.", f"The release has no {UPDATE_ARCHIVE} and its signature.")
     status, archive = github_get(assets[UPDATE_ARCHIVE], "application/octet-stream")
     sig_status, sig = github_get(assets[UPDATE_ARCHIVE + ".sig"], "application/octet-stream")
     if status != 200 or sig_status != 200:
-        return f"Téléchargement impossible (HTTP {status} / {sig_status})."
+        return tr(f"Téléchargement impossible (HTTP {status} / {sig_status}).", f"Download failed (HTTP {status} / {sig_status}).")
     try:
         signature = base64.b64decode(sig.strip(), validate=True)
     except ValueError:
         signature = b""
     if not ed25519_verify(base64.b64decode(UPDATE_PUBLIC_KEY), archive, signature):
-        return "Signature invalide : mise à jour refusée."
+        return tr("Signature invalide : mise à jour refusée.", "Invalid signature: update refused.")
     try:
         with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
             files = {member: tar.extractfile(member).read() for member in UPDATE_FILES}
     except (tarfile.TarError, KeyError, AttributeError, OSError):
-        return "Archive illisible."
+        return tr("Archive illisible.", "Unreadable archive.")
     if f'\nVERSION = "{release["version"]}"\n'.encode() not in files["linux/work_overlay.py"]:
-        return "L'archive ne correspond pas à la version annoncée."
+        return tr("L'archive ne correspond pas à la version annoncée.", "The archive does not match the announced version.")
     try:
         for member, target in UPDATE_FILES.items():
             tmp = target.with_name(target.name + ".new")
@@ -242,7 +268,7 @@ def last_activity(entries):
         if kind == "text":
             return "💬 " + shorten(block.get("text", "")), date
         if kind in ("thinking", "redacted_thinking"):
-            return "💭 réfléchit…", date
+            return "💭 " + tr("réfléchit…", "thinking…"), date
     return "", None
 
 
@@ -344,8 +370,9 @@ def parse_worktrees(text):
 
 def worktree_state_label(state):
     if state.startswith("merged"):
-        return "fusionnée"
-    return {"kept: local changes": "changements non commités", "kept: detached HEAD": "HEAD détachée"}.get(state, "non fusionnée")
+        return tr("fusionnée", "merged")
+    return {"kept: local changes": tr("changements non commités", "uncommitted changes"),
+            "kept: detached HEAD": tr("HEAD détachée", "detached HEAD")}.get(state, tr("non fusionnée", "not merged"))
 
 
 def valid_branch(b):
@@ -407,24 +434,28 @@ def fetch_linear(key):
 
 ROUTINES_FILE = CONFIG_FILE.parent / "routines.json"
 
-EXAMPLE_ROUTINES = """[
-  {
-    "name": "Point du matin",
-    "at": "09:00",
-    "days": ["mon", "tue", "wed", "thu", "fri"],
-    "cwd": "~",
-    "prompt": "Résume ce que j'ai fait hier dans mes dépôts git (commits, branches, changements non commités) et dis-moi ce qui reste en cours."
-  },
-  {
-    "name": "Branches à nettoyer",
-    "cwd": "~",
-    "ui": "choices",
-    "model": "haiku",
-    "effort": "low",
-    "prompt": "Dans mes dépôts git, trouve les branches locales déjà fusionnées. Pour chacune, propose la commande git qui la supprime."
-  }
-]
-"""
+
+def example_routines():
+    return json.dumps([
+        {
+            "name": tr("Point du matin", "Morning recap"),
+            "at": "09:00",
+            "days": ["mon", "tue", "wed", "thu", "fri"],
+            "cwd": "~",
+            "prompt": tr("Résume ce que j'ai fait hier dans mes dépôts git (commits, branches, changements non commités) et dis-moi ce qui reste en cours.",
+                         "Summarize what I did yesterday in my git repositories (commits, branches, uncommitted changes) and tell me what is still in progress."),
+        },
+        {
+            "name": tr("Branches à nettoyer", "Branches to clean up"),
+            "cwd": "~",
+            "ui": "choices",
+            "model": "haiku",
+            "effort": "low",
+            "prompt": tr("Dans mes dépôts git, trouve les branches locales déjà fusionnées. Pour chacune, propose la commande git qui la supprime.",
+                         "In my git repositories, find the local branches that are already merged. For each one, suggest the git command that deletes it."),
+        },
+    ], indent=2, ensure_ascii=False) + "\n"
+
 
 CHOICES_INSTRUCTION = (
     "\n\nRun without asking anything and change nothing. Return what you would propose as `choices`: "
@@ -465,7 +496,7 @@ def parse_choices(text):
         return None, shorten(text, 200)
     choices = (o.get("structured_output") or {}).get("choices") if isinstance(o, dict) else None
     if not isinstance(choices, list) or o.get("is_error"):
-        return None, shorten((o.get("result") if isinstance(o, dict) else None) or "réponse sans choix", 200)
+        return None, shorten((o.get("result") if isinstance(o, dict) else None) or tr("réponse sans choix", "answer without choices"), 200)
     return [{"section": c.get("section") or "", "label": c.get("label") or "", "detail": c.get("detail") or "",
              "launch": [(l["cwd"], l["prompt"]) for l in c.get("launch") or [] if isinstance(l.get("cwd"), str) and isinstance(l.get("prompt"), str)]}
             for c in choices if isinstance(c, dict)], ""
@@ -562,10 +593,71 @@ def pid_alive(pid):
         return False
 
 
+def parse_git_info(status, shortstat):
+    branch, oid, files = "", "", 0
+    for line in status.splitlines():
+        if line.startswith("# branch.head "):
+            branch = line[14:]
+        elif line.startswith("# branch.oid "):
+            oid = line[13:]
+        elif line.startswith(("1 ", "2 ", "u ", "? ")):
+            files += 1
+    if not branch:
+        return None
+    if branch == "(detached)":
+        branch = oid[:7]
+
+    def count(word):
+        m = re.search(r"(\d+) " + word, shortstat)
+        return int(m.group(1)) if m else 0
+
+    return {"branch": branch, "files": files, "added": count("insertion"), "removed": count("deletion")}
+
+
+def read_git_info(cwd):
+    def git(*args):
+        flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            r = subprocess.run(["git", "--no-optional-locks", "-C", cwd, *args], capture_output=True, text=True, errors="replace",
+                               stdin=subprocess.DEVNULL, timeout=10, creationflags=flags)
+        except (OSError, subprocess.SubprocessError):
+            return None
+        return r.stdout if r.returncode == 0 else None
+
+    status = git("status", "--porcelain=v2", "--branch")
+    return parse_git_info(status, git("diff", "HEAD", "--shortstat") or "") if status else None
+
+
+def fmt_files(n):
+    return f"{n} {tr('fichiers', 'files') if n > 1 else tr('fichier', 'file')}"
+
+
+class GitWatcher:
+    """Branch and uncommitted changes of each session folder, read off the UI thread."""
+
+    def __init__(self):
+        self.cache = {}
+        self.pending = set()
+
+    def get(self, cwd, now):
+        if not cwd:
+            return None
+        date, info = self.cache.get(cwd, (0, None))
+        if now - date >= 30 and cwd not in self.pending:
+            self.pending.add(cwd)
+            threading.Thread(target=self.refresh, args=(cwd,), daemon=True).start()
+        return info
+
+    def refresh(self, cwd):
+        self.cache[cwd] = (time.time(), read_git_info(cwd))
+        self.pending.discard(cwd)
+
+
 class SessionScanner:
     def __init__(self):
         self.transcripts = {}
         self.titles = {}
+        self.git = GitWatcher()
 
     def transcript(self, sid):
         p = self.transcripts.get(sid)
@@ -620,7 +712,7 @@ class SessionScanner:
             rows.append({
                 "label": m.get("description") or base,
                 "kind": m.get("agentType") or "agent",
-                "activity": act if running else "✅ terminé",
+                "activity": act if running else "✅ " + tr("terminé", "done"),
                 "running": running,
                 "updated": updated,
             })
@@ -660,7 +752,9 @@ class SessionScanner:
                 "updated": updated,
                 "tokens5h": ledger.total(now - 5 * 3600, sid),
                 "pid": pid,
+                "cwd": cwd,
                 "agents": agents,
+                "git": self.git.get(cwd, now),
             })
         return sorted(rows, key=lambda r: (r["status"] != "busy", -r["updated"]))
 
@@ -680,7 +774,7 @@ class QuotaFetcher:
         if not self.token:
             self.token = self.read_token()
         if not self.token:
-            return None, "Token Claude introuvable (~/.claude/.credentials.json)", None
+            return None, tr("Token Claude introuvable (~/.claude/.credentials.json)", "Claude token not found (~/.claude/.credentials.json)"), None
         req = urllib.request.Request(
             "https://api.anthropic.com/api/oauth/usage",
             headers={
@@ -701,7 +795,7 @@ class QuotaFetcher:
                 retry_after = float(retry_after) if retry_after else None
             except ValueError:
                 retry_after = None
-            return None, "limite d'appels atteinte" if e.code == 429 else f"HTTP {e.code}", retry_after
+            return None, tr("limite d'appels atteinte", "rate limit reached") if e.code == 429 else f"HTTP {e.code}", retry_after
         except (urllib.error.URLError, OSError, ValueError) as e:
             return None, str(e), None
         rows = []
@@ -710,7 +804,7 @@ class QuotaFetcher:
                 continue
             rows.append({
                 "id": k,
-                "label": QUOTA_LABELS.get(k, k.replace("_", " ")),
+                "label": k.replace("_", " "),
                 "pct": float(v["utilization"]),
                 "resets_at": parse_date(v.get("resets_at")),
             })
@@ -724,7 +818,7 @@ class QuotaFetcher:
             rid = "seven_day_" + name.lower()
             if any(r["id"] == rid for r in rows):
                 continue
-            rows.append({"id": rid, "label": f"Semaine {name}", "pct": float(pct), "resets_at": parse_date(lim.get("resets_at"))})
+            rows.append({"id": rid, "label": name, "pct": float(pct), "resets_at": parse_date(lim.get("resets_at"))})
         rows.sort(key=lambda r: (QUOTA_ORDER.index(r["id"]) if r["id"] in QUOTA_ORDER else 99, r["id"]))
         return rows, None, None
 
@@ -752,7 +846,7 @@ def fmt_reset(t, now):
     s = int(max(0, t - now))
     h, m = s // 3600, (s % 3600) // 60
     if h >= 24:
-        return f"↻ {h // 24}j {h % 24}h"
+        return f"↻ {h // 24}{tr('j', 'd')} {h % 24}h"
     return f"↻ {h}h{m:02d}" if h else f"↻ {m} min"
 
 
@@ -760,7 +854,10 @@ def quota_level(p):
     return "high" if p >= 90 else "mid" if p >= 70 else "low"
 
 
-STATUS_LABELS = {"busy": "travaille", "idle": "en attente"}
+def status_label(status):
+    return {"busy": tr("travaille", "working"), "idle": tr("en attente", "waiting")}.get(status, status)
+
+
 COMPACT_SESSIONS = 3
 
 
@@ -772,6 +869,9 @@ def dump():
     print("tokens 5h:", fmt_tokens(ledger.total(now - 5 * 3600)), "today:", fmt_tokens(ledger.total(start_of_day)))
     for s in SessionScanner().scan(ledger, now):
         print(f"[{s['status']}] {s['project']} — {s['title']} — {s['activity']} ({fmt_age(s['updated'], now)}, {fmt_tokens(s['tokens5h'])})")
+        g = read_git_info(s["cwd"]) if s["cwd"] else None
+        if g:
+            print(f"   git: {g['branch']} · {fmt_files(g['files'])} +{g['added']} −{g['removed']}")
         for a in s["agents"]:
             print(f"   ↳ {a['label']} [{a['kind']}] {a['activity']}")
     for a in ArtifactScanner().scan():
@@ -789,10 +889,16 @@ def dump():
         print(f"   {i['id']} — {shorten(i['title'], 50)} [{i['branch']}]")
     for r in load_routines():
         print(f"routine: {r['name']} at {r['at'] or '-'} {r['days']} in {r['cwd']}: {shorten(r['prompt'], 60)}")
+    assert parse_git_info("# branch.oid abc1234def\n# branch.head feat/x\n1 .M N... 100644 100644 100644 a b f.txt\n"
+                          "2 R. N... 100644 100644 100644 a b R100 n\to\n? new.txt\n", " 2 files changed, 12 insertions(+), 3 deletions(-)\n") == {
+        "branch": "feat/x", "files": 3, "added": 12, "removed": 3}
+    assert parse_git_info("# branch.oid abc1234def\n# branch.head (detached)\n", " 1 file changed, 1 insertion(+)\n") == {
+        "branch": "abc1234", "files": 0, "added": 1, "removed": 0}
+    assert parse_git_info("fatal: not a git repository", "") is None
     assert [(w["branch"], worktree_state_label(w["state"])) for w in parse_worktrees(
         "/r\t/r-wt/a\tfeat/a\tkept: local changes\nnoise\n/r\t/x\t?\tmerged into origin/main\n")] == [
         ("feat/a", "changements non commités"), ("?", "fusionnée")]
-    assert [r["ui"] for r in parse_routines(EXAMPLE_ROUTINES)] == ["", "choices"] and parse_routines("{") == [] and parse_routines('[{"name": 1}]') == []
+    assert [r["ui"] for r in parse_routines(example_routines())] == ["", "choices"] and parse_routines("{") == [] and parse_routines('[{"name": 1}]') == []
     morning = {"name": "m", "at": "08:00", "days": ["mon", "tue", "wed", "thu", "fri"], "cwd": "~/git", "prompt": "/morning-recap"}
     friday, saturday = datetime(2026, 12, 4, 8, 30), datetime(2026, 12, 5, 9, 0)
     assert routine_due(morning, friday, None) and routine_due(morning, friday, "2026-12-03")
@@ -820,7 +926,7 @@ def dump():
     if "--quota" in sys.argv:
         rows, err, _ = QuotaFetcher().fetch()
         for r in rows or []:
-            print(f"quota {r['label']}: {r['pct']:.0f} % {fmt_reset(r['resets_at'], now)}")
+            print(f"quota {quota_label(r)}: {r['pct']:.0f} % {fmt_reset(r['resets_at'], now)}")
         if err:
             print(err)
 
@@ -838,12 +944,14 @@ window { background-color: transparent; }
 .small { font-size: 10px; }
 .dim { color: rgba(255, 255, 255, 0.55); }
 .label { font-size: 11px; }
+.session-title { font-size: 12px; font-weight: 500; }
 .bold { font-weight: 600; }
 .card { background-color: rgba(255, 255, 255, 0.06); border-radius: 8px; padding: 8px; }
 .dot-busy { color: #34c759; }
 .dot-idle { color: #8e8e93; }
 .dot-other { color: #ff9f0a; }
 .dot-agent { color: #0a84ff; }
+.removed { color: #ff453a; }
 .warn { color: #ff9f0a; font-size: 10px; }
 .flat { background: none; border: none; box-shadow: none; padding: 0 4px; color: #eee; min-height: 0; min-width: 0; }
 .toggle { font-size: 14px; padding: 2px 9px; }
@@ -886,6 +994,7 @@ def run_gui():
     class Overlay:
         def __init__(self):
             self.config = self.load_config()
+            set_language(self.config.get("language"))
             self.ledger = Ledger()
             self.scanner = SessionScanner()
             self.quotas = QuotaFetcher()
@@ -1010,19 +1119,29 @@ def run_gui():
         def build_menu(self, with_toggle):
             menu = Gtk.Menu()
             arts_menu, skills_menu, routines_menu = Gtk.Menu(), Gtk.Menu(), Gtk.Menu()
-            entries = [("Afficher / masquer", self.toggle_visible)] if with_toggle else []
-            entries += [("Réduire / déplier", self.toggle_collapsed),
-                        ("Rafraîchir les quotas", self.refresh_quota),
-                        ("Vérifier les mises à jour", self.update_from_github),
-                        ("Lancer au démarrage", self.toggle_autostart, "check"),
+            languages = Gtk.Menu()
+            chosen = self.config.get("language") or ""
+            for label, code in ((tr("Automatique (système)", "Automatic (system)"), ""), ("Français", "fr"), ("English", "en")):
+                item = Gtk.CheckMenuItem(label=label)
+                item.set_draw_as_radio(True)
+                item.set_active(code == chosen)
+                # after set_active, which also emits "activate"; later, as the handler replaces this menu
+                item.connect("activate", lambda _i, code=code: GLib.idle_add(self.pick_language, code))
+                languages.append(item)
+            entries = [(tr("Afficher / masquer", "Show / hide"), self.toggle_visible)] if with_toggle else []
+            entries += [(tr("Réduire / déplier", "Collapse / expand"), self.toggle_collapsed),
+                        (tr("Rafraîchir les quotas", "Refresh quotas"), self.refresh_quota),
+                        (tr("Vérifier les mises à jour", "Check for updates"), self.update_from_github),
+                        (tr("Lancer au démarrage", "Launch at login"), self.toggle_autostart, "check"),
+                        (tr("Langue", "Language"), languages),
                         None,
-                        ("Derniers artifacts", arts_menu),
-                        ("Lancer un skill", skills_menu),
+                        (tr("Derniers artifacts", "Latest artifacts"), arts_menu),
+                        (tr("Lancer un skill", "Run a skill"), skills_menu),
                         ("Worktrees…", self.manage_worktrees),
-                        ("Nettoyer les worktrees…", self.clean_worktrees),
+                        (tr("Nettoyer les worktrees…", "Clean up worktrees…"), self.clean_worktrees),
                         ("Routines", routines_menu),
                         None,
-                        ("Quitter", lambda *_: Gtk.main_quit())]
+                        (tr("Quitter", "Quit"), lambda *_: Gtk.main_quit())]
             for entry in entries:
                 if entry is None:
                     menu.append(Gtk.SeparatorMenuItem())
@@ -1044,6 +1163,24 @@ def run_gui():
             menu.show_all()
             return menu
 
+        def pick_language(self, code):
+            if code:
+                self.config["language"] = code
+            else:
+                self.config.pop("language", None)
+            self.save_config()
+            set_language(code)
+            self.extras, self.autostart_items, self.extras_state = [], [], None
+            self.menu = self.build_menu(with_toggle=False)
+            if self.indicator:
+                self.indicator.set_menu(self.build_menu(with_toggle=True))
+            self.fill_extras()
+            for _arts, _skills, routines_menu in self.extras:
+                self.fill_routines(routines_menu)
+            self.update_indicator()
+            self.tick()
+            return False
+
         def fill_extras(self):
             now = time.time()
             arts = [(f"{shorten(a['title'], 60)}  ·  {fmt_age(a['date'], now)}", a["url"]) for a in self.artifacts]
@@ -1060,7 +1197,7 @@ def run_gui():
                     item.connect("activate", lambda _i, url=url: subprocess.Popen(["xdg-open", url]))
                     arts_menu.append(item)
                 if not arts:
-                    item = Gtk.MenuItem(label="Aucun artifact sur 30 jours")
+                    item = Gtk.MenuItem(label=tr("Aucun artifact sur 30 jours", "No artifact in the last 30 days"))
                     item.set_sensitive(False)
                     arts_menu.append(item)
                 for plugin, names in skills:
@@ -1092,25 +1229,25 @@ def run_gui():
                 repos.insert(0, last)
             issues = self.linear or []
             dialog = Gtk.Dialog(title=f"/{skill}", transient_for=self.win)
-            dialog.add_buttons("Annuler", Gtk.ResponseType.CANCEL, "Lancer", Gtk.ResponseType.OK)
+            dialog.add_buttons(tr("Annuler", "Cancel"), Gtk.ResponseType.CANCEL, tr("Lancer", "Run"), Gtk.ResponseType.OK)
             box = dialog.get_content_area()
             box.set_spacing(6)
             box.set_border_width(10)
             repo = Gtk.ComboBoxText()
-            for r in repos + ["Autre dossier…"]:
+            for r in repos + [tr("Autre dossier…", "Other folder…")]:
                 repo.append_text(r)
             repo.set_active(0)
             linear = Gtk.ComboBoxText()
-            linear.append_text("Linear indisponible (linear_api_key dans config.json)" if self.linear is None else "Aucune tâche Linear")
+            linear.append_text(tr("Linear indisponible (linear_api_key dans config.json)", "Linear unavailable (linear_api_key in config.json)") if self.linear is None else tr("Aucune tâche Linear", "No Linear issue"))
             for i in issues:
                 linear.append_text(f"{i['id']} — {shorten(i['title'], 50)}")
             linear.set_active(0)
-            args = Gtk.Entry(placeholder_text="Arguments (optionnel)")
-            branch = Gtk.Entry(placeholder_text="Branche (vide = branche courante)")
+            args = Gtk.Entry(placeholder_text=tr("Arguments (optionnel)", "Arguments (optional)"))
+            branch = Gtk.Entry(placeholder_text=tr("Branche (vide = branche courante)", "Branch (empty = current branch)"))
             linear.connect("changed", lambda c: c.get_active() > 0 and branch.set_text(issues[c.get_active() - 1]["branch"]))
-            worktree = Gtk.CheckButton(label="Worktree séparé pour la branche (dossier <repo>-worktrees)")
+            worktree = Gtk.CheckButton(label=tr("Worktree séparé pour la branche (dossier <repo>-worktrees)", "Separate worktree for the branch (<repo>-worktrees folder)"))
             worktree.set_active(True)
-            push = Gtk.CheckButton(label="Pousser la branche quand Claude se termine")
+            push = Gtk.CheckButton(label=tr("Pousser la branche quand Claude se termine", "Push the branch when Claude finishes"))
             for w in (repo, linear, args, branch, worktree, push):
                 box.add(w)
             dialog.show_all()
@@ -1124,14 +1261,14 @@ def run_gui():
             if not ok:
                 return
             if path is None:
-                chooser = Gtk.FileChooserDialog(title="Dossier du dépôt", transient_for=self.win, action=Gtk.FileChooserAction.SELECT_FOLDER)
-                chooser.add_buttons("Annuler", Gtk.ResponseType.CANCEL, "Choisir", Gtk.ResponseType.OK)
+                chooser = Gtk.FileChooserDialog(title=tr("Dossier du dépôt", "Repository folder"), transient_for=self.win, action=Gtk.FileChooserAction.SELECT_FOLDER)
+                chooser.add_buttons(tr("Annuler", "Cancel"), Gtk.ResponseType.CANCEL, tr("Choisir", "Choose"), Gtk.ResponseType.OK)
                 path = chooser.get_filename() if chooser.run() == Gtk.ResponseType.OK else None
                 chooser.destroy()
                 if not path:
                     return
             if b and not valid_branch(b):
-                self.show_message(Gtk.MessageType.ERROR, "Nom de branche invalide", b)
+                self.show_message(Gtk.MessageType.ERROR, tr("Nom de branche invalide", "Invalid branch name"), b)
                 return
             self.config["skill_repo"] = path
             self.save_config()
@@ -1142,16 +1279,16 @@ def run_gui():
                 menu.remove(child)
             routines = load_routines()
             for r in routines:
-                when = r["at"] + (" " + ",".join(r["days"]) if r["days"] else "") if r["at"] else "à la demande"
+                when = r["at"] + (" " + ",".join(r["days"]) if r["days"] else "") if r["at"] else tr("à la demande", "on demand")
                 item = Gtk.MenuItem(label=f"{r['name']}  ·  {when}")
                 item.connect("activate", lambda _i, r=r: self.start_routine(r))
                 menu.append(item)
             if not routines:
-                item = Gtk.MenuItem(label="Aucune routine")
+                item = Gtk.MenuItem(label=tr("Aucune routine", "No routine"))
                 item.set_sensitive(False)
                 menu.append(item)
             menu.append(Gtk.SeparatorMenuItem())
-            edit = Gtk.MenuItem(label="Modifier les routines…")
+            edit = Gtk.MenuItem(label=tr("Modifier les routines…", "Edit routines…"))
             edit.connect("activate", self.edit_routines)
             menu.append(edit)
             menu.show_all()
@@ -1173,7 +1310,7 @@ def run_gui():
 
         def choices_done(self, title, choices, error, flags=""):
             if choices is None:
-                self.show_message(Gtk.MessageType.ERROR, f"La routine {title} a échoué", error)
+                self.show_message(Gtk.MessageType.ERROR, tr(f"La routine {title} a échoué", f"Routine {title} failed"), error)
                 return False
             dialog = Gtk.Dialog(title=title, transient_for=self.win)
             box = dialog.get_content_area()
@@ -1189,15 +1326,15 @@ def run_gui():
                     text = shorten(c["label"], 80) + (f"   ({shorten(c['detail'], 60)})" if c["detail"] else "")
                     check = Gtk.CheckButton(label=text)
                     check.set_sensitive(bool(c["launch"]))
-                    check.set_tooltip_text("\n".join(f"{cwd} : {prompt}" for cwd, prompt in c["launch"]) or "Rien à lancer")
+                    check.set_tooltip_text("\n".join(f"{cwd} : {prompt}" for cwd, prompt in c["launch"]) or tr("Rien à lancer", "Nothing to run"))
                     if c["launch"]:
                         boxes.append((check, c))
                     box.add(check)
             if not choices:
-                box.add(Gtk.Label(label="Rien à proposer.", xalign=0))
-            dialog.add_button("Fermer", Gtk.ResponseType.CANCEL)
+                box.add(Gtk.Label(label=tr("Rien à proposer.", "Nothing to suggest."), xalign=0))
+            dialog.add_button(tr("Fermer", "Close"), Gtk.ResponseType.CANCEL)
             if boxes:
-                dialog.add_button("Lancer la sélection", Gtk.ResponseType.OK)
+                dialog.add_button(tr("Lancer la sélection", "Run the selection"), Gtk.ResponseType.OK)
             dialog.show_all()
             ok = dialog.run() == Gtk.ResponseType.OK
             chosen = [c for check, c in boxes if check.get_active()]
@@ -1211,7 +1348,7 @@ def run_gui():
         def edit_routines(self, *_):
             if not ROUTINES_FILE.exists():
                 ROUTINES_FILE.parent.mkdir(parents=True, exist_ok=True)
-                ROUTINES_FILE.write_text(EXAMPLE_ROUTINES)
+                ROUTINES_FILE.write_text(example_routines(), encoding="utf-8")
             subprocess.Popen(["xdg-open", str(ROUTINES_FILE)])
 
         def run_due_routines(self):
@@ -1239,7 +1376,7 @@ def run_gui():
             box = dialog.get_content_area()
             box.set_spacing(4)
             box.set_border_width(12)
-            box.add(Gtk.Label(label="Cochez ceux à supprimer (survolez-en un pour voir son dossier). Les branches sont gardées.", xalign=0))
+            box.add(Gtk.Label(label=tr("Cochez ceux à supprimer (survolez-en un pour voir son dossier). Les branches sont gardées.", "Check the ones to remove (hover one to see its folder). Branches are kept."), xalign=0))
             checks = []
             for w in worktrees:
                 check = Gtk.CheckButton(label=f"{os.path.basename(w['repo'])} · {w['branch']}  —  {worktree_state_label(w['state'])}")
@@ -1247,10 +1384,10 @@ def run_gui():
                 checks.append((check, w))
                 box.add(check)
             if not worktrees:
-                box.add(Gtk.Label(label="Aucun worktree dans vos dépôts récents.", xalign=0))
-            dialog.add_button("Fermer", Gtk.ResponseType.CANCEL)
+                box.add(Gtk.Label(label=tr("Aucun worktree dans vos dépôts récents.", "No worktree in your recent repositories."), xalign=0))
+            dialog.add_button(tr("Fermer", "Close"), Gtk.ResponseType.CANCEL)
             if worktrees:
-                dialog.add_button("Supprimer la sélection", Gtk.ResponseType.OK)
+                dialog.add_button(tr("Supprimer la sélection", "Remove the selection"), Gtk.ResponseType.OK)
             dialog.show_all()
             ok = dialog.run() == Gtk.ResponseType.OK
             chosen = [w for check, w in checks if check.get_active()]
@@ -1260,9 +1397,9 @@ def run_gui():
             dirty = [w for w in chosen if w["state"] == "kept: local changes"]
             if dirty:
                 confirm = Gtk.MessageDialog(transient_for=self.win, message_type=Gtk.MessageType.WARNING,
-                                            buttons=Gtk.ButtonsType.OK_CANCEL, text="Supprimer des changements non commités ?")
+                                            buttons=Gtk.ButtonsType.OK_CANCEL, text=tr("Supprimer des changements non commités ?", "Remove uncommitted changes?"))
                 confirm.format_secondary_text("\n".join(f"• {w['branch']} — {w['dir']}" for w in dirty)
-                                              + "\n\nLeurs changements non commités seront perdus.")
+                                              + "\n\n" + tr("Leurs changements non commités seront perdus.", "Their uncommitted changes will be lost."))
                 answer = confirm.run()
                 confirm.destroy()
                 if answer != Gtk.ResponseType.OK:
@@ -1275,7 +1412,7 @@ def run_gui():
                     failed.append(f"{w['branch']} : {shorten(r.stderr, 120)}")
                 subprocess.run(["git", "-C", w["repo"], "worktree", "prune"], capture_output=True)
             if failed:
-                self.show_message(Gtk.MessageType.ERROR, "Certains worktrees n'ont pas été supprimés", "\n".join(failed))
+                self.show_message(Gtk.MessageType.ERROR, tr("Certains worktrees n'ont pas été supprimés", "Some worktrees were not removed"), "\n".join(failed))
             return False
 
         def clean_worktrees(self, *_):
@@ -1290,7 +1427,8 @@ def run_gui():
             os.chmod(script, 0o700)
             command = terminal_command(script, self.config.get("terminal"))
             if not command:
-                self.show_message(Gtk.MessageType.ERROR, "Aucun terminal trouvé", 'Ajoutez "terminal" dans config.json, par exemple "kitty".')
+                self.show_message(Gtk.MessageType.ERROR, tr("Aucun terminal trouvé", "No terminal found"),
+                                  tr('Ajoutez "terminal" dans config.json, par exemple "kitty".', 'Add "terminal" to config.json, for example "kitty".'))
                 return
             subprocess.Popen(command)
 
@@ -1309,7 +1447,7 @@ def run_gui():
             shown = [q for q in self.quota_rows if q["id"] in ("five_hour", "seven_day")]
             text = " · ".join(f"{q['pct']:.0f}%" for q in shown) or "–"
             self.indicator.set_label(text, "100% · 100%")
-            details = [f"{q['label']} : {q['pct']:.0f} % {fmt_reset(q['resets_at'], time.time())}" for q in self.quota_rows]
+            details = [f"{quota_label(q)}{tr(' :', ':')} {q['pct']:.0f} % {fmt_reset(q['resets_at'], time.time())}" for q in self.quota_rows]
             self.indicator.set_title("\n".join(details) or "Work overlay")
 
         def toggle_autostart(self, item):
@@ -1337,13 +1475,13 @@ def run_gui():
 
             try:
                 if self.awake_cookie is None:
-                    args = GLib.Variant("(ss)", ("Work overlay", "Garder l'écran allumé"))
+                    args = GLib.Variant("(ss)", ("Work overlay", tr("Garder l'écran allumé", "Keep the screen on")))
                     self.awake_cookie = call("Inhibit", args, GLib.VariantType("(u)")).unpack()[0]
                 else:
                     cookie, self.awake_cookie = self.awake_cookie, None
                     call("UnInhibit", GLib.Variant("(u)", (cookie,)), None)
             except GLib.Error as e:
-                self.show_message(Gtk.MessageType.ERROR, "Impossible de garder l'écran allumé", e.message)
+                self.show_message(Gtk.MessageType.ERROR, tr("Impossible de garder l'écran allumé", "Could not keep the screen on"), e.message)
             self.render()
 
         def confirm_stop(self, s):
@@ -1351,9 +1489,9 @@ def run_gui():
                 transient_for=self.win,
                 message_type=Gtk.MessageType.WARNING,
                 buttons=Gtk.ButtonsType.OK_CANCEL,
-                text=f"Arrêter la session {s['project']} ?",
+                text=tr(f"Arrêter la session {s['project']} ?", f"Stop the {s['project']} session?"),
             )
-            dialog.format_secondary_text(f"Le processus Claude Code (pid {s['pid']}) et ses agents seront arrêtés.")
+            dialog.format_secondary_text(tr(f"Le processus Claude Code (pid {s['pid']}) et ses agents seront arrêtés.", f"The Claude Code process (pid {s['pid']}) and its agents will be stopped."))
             answer = dialog.run()
             dialog.destroy()
             if answer != Gtk.ResponseType.OK:
@@ -1361,7 +1499,7 @@ def run_gui():
             try:
                 os.kill(s["pid"], signal.SIGTERM)
             except OSError as e:
-                self.show_message(Gtk.MessageType.ERROR, "Impossible d'arrêter la session", str(e))
+                self.show_message(Gtk.MessageType.ERROR, tr("Impossible d'arrêter la session", "Could not stop the session"), str(e))
             self.tick()
 
         def show_message(self, kind, title, text):
@@ -1380,15 +1518,16 @@ def run_gui():
             self.updating = False
             if release is None:
                 if not silent:
-                    self.show_message(Gtk.MessageType.ERROR, "Échec de la mise à jour", error)
+                    self.show_message(Gtk.MessageType.ERROR, tr("Échec de la mise à jour", "Update failed"), error)
                 return False
             if not is_newer(release["version"], VERSION):
                 if not silent:
-                    self.show_message(Gtk.MessageType.INFO, "Déjà à jour", f"Version {VERSION}.")
+                    self.show_message(Gtk.MessageType.INFO, tr("Déjà à jour", "Already up to date"), f"Version {VERSION}.")
                 return False
             dialog = Gtk.MessageDialog(transient_for=self.win, message_type=Gtk.MessageType.QUESTION,
-                                       buttons=Gtk.ButtonsType.OK_CANCEL, text=f"Version {release['version']} disponible")
-            dialog.format_secondary_text(f"Version actuelle : {VERSION}\n\n{release['notes'][:1500]}\n\nL'overlay sera téléchargé, vérifié puis relancé.")
+                                       buttons=Gtk.ButtonsType.OK_CANCEL, text=tr(f"Version {release['version']} disponible", f"Version {release['version']} available"))
+            dialog.format_secondary_text(tr(f"Version actuelle : {VERSION}", f"Current version: {VERSION}") + f"\n\n{release['notes'][:1500]}\n\n"
+                                         + tr("L'overlay sera téléchargé, vérifié puis relancé.", "The overlay will be downloaded, verified, then relaunched."))
             answer = dialog.run()
             dialog.destroy()
             if answer != Gtk.ResponseType.OK:
@@ -1400,7 +1539,7 @@ def run_gui():
         def update_installed(self, error):
             self.updating = False
             if error:
-                self.show_message(Gtk.MessageType.ERROR, "Échec de la mise à jour", error)
+                self.show_message(Gtk.MessageType.ERROR, tr("Échec de la mise à jour", "Update failed"), error)
                 return False
             os.execv(sys.executable, [sys.executable, *sys.argv])
 
@@ -1498,22 +1637,22 @@ def run_gui():
             if collapsed and self.quota_rows:
                 q = self.quota_rows[0]
                 header.pack_start(self.label(f"{q['pct']:.0f} %", "label", "bold", ellipsize=False), False, False, 0)
-                header.pack_start(self.label(f"· {len(busy)} actives", "label", "dim", ellipsize=False), False, False, 0)
+                header.pack_start(self.label(f"· {len(busy)} {tr('actives', 'active')}", "label", "dim", ellipsize=False), False, False, 0)
             if collapsed and self.awake_cookie is not None:
                 header.pack_start(self.label("☕", "warn", ellipsize=False), False, False, 0)
             toggle = Gtk.Button(label="▴" if not collapsed else "▾")
             toggle.get_style_context().add_class("flat")
             toggle.get_style_context().add_class("toggle")
-            toggle.set_tooltip_text("Déplier" if collapsed else "Réduire")
+            toggle.set_tooltip_text(tr("Déplier", "Expand") if collapsed else tr("Réduire", "Collapse"))
             toggle.connect("clicked", self.toggle_collapsed)
             header.pack_end(toggle, False, False, 0)
             totals = "" if self.loading else (
-                f"5h {fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {fmt_tokens(self.ledger.total(start_of_day))}")
+                f"5h {fmt_tokens(self.ledger.total(now - 5 * 3600))} · {tr('jour', 'day')} {fmt_tokens(self.ledger.total(start_of_day))}")
             header.pack_end(self.label(totals, "small", "dim", ellipsize=False), False, False, 0)
             self.root.pack_start(header, False, False, 0)
 
             if collapsed and self.loading:
-                self.root.pack_start(self.loading_row("Chargement des sessions…"), False, False, 0)
+                self.root.pack_start(self.loading_row(tr("Chargement des sessions…", "Loading sessions…")), False, False, 0)
             if collapsed and self.sessions:
                 for s in self.sessions[:COMPACT_SESSIONS]:
                     line = self.session_line(s, now)
@@ -1526,18 +1665,19 @@ def run_gui():
                     more = Gtk.Button(label=f"+ {extra} session{'s' if extra > 1 else ''}")
                     more.get_style_context().add_class("pill")
                     more.set_halign(Gtk.Align.CENTER)
-                    more.set_tooltip_text("Déplier pour voir toutes les sessions")
+                    more.set_tooltip_text(tr("Déplier pour voir toutes les sessions", "Expand to see all sessions"))
                     more.connect("clicked", self.toggle_collapsed)
                     self.root.pack_start(more, False, False, 0)
 
             if not collapsed:
                 if self.quota_error:
-                    prefix = f"Quota d'il y a {fmt_age(self.quota_updated, now)}" if self.quota_updated else "Quota indisponible"
+                    age = fmt_age(self.quota_updated, now) if self.quota_updated else ""
+                    prefix = tr(f"Quota d'il y a {age}", f"Quota from {age} ago") if age else tr("Quota indisponible", "Quota unavailable")
                     self.root.pack_start(self.label(f"{prefix} · {self.quota_error}", "warn"), False, False, 0)
                 for q in self.quota_rows or PLACEHOLDER_QUOTAS:
                     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
                     line = Gtk.Box(spacing=6)
-                    line.pack_start(self.label(q["label"], "label", "bold", ellipsize=False), False, False, 0)
+                    line.pack_start(self.label(quota_label(q), "label", "bold", ellipsize=False), False, False, 0)
                     if q["pct"] < 0 and self.quota_loading:
                         spinner = Gtk.Spinner()
                         spinner.start()
@@ -1553,19 +1693,20 @@ def run_gui():
                     box.pack_start(bar, False, False, 0)
                     self.root.pack_start(box, False, False, 0)
                 awake = self.awake_cookie is not None
-                pill = Gtk.Button(label="☕ Écran maintenu allumé" if awake else "☕ Garder l'écran allumé")
+                pill = Gtk.Button(label="☕ " + (tr("Écran maintenu allumé", "Screen kept on") if awake else tr("Garder l'écran allumé", "Keep the screen on")))
                 pill.get_style_context().add_class("pill")
                 if awake:
                     pill.get_style_context().add_class("pill-on")
                 pill.set_halign(Gtk.Align.CENTER)
-                pill.set_tooltip_text("Ne plus empêcher la mise en veille de l'écran" if awake
-                                      else "Empêcher la mise en veille de l'écran tant que l'overlay tourne")
+                pill.set_tooltip_text(tr("Ne plus empêcher la mise en veille de l'écran", "Let the screen sleep again") if awake
+                                      else tr("Empêcher la mise en veille de l'écran tant que l'overlay tourne",
+                                              "Keep the screen from sleeping while the overlay runs"))
                 pill.connect("clicked", self.toggle_awake)
                 self.root.pack_start(pill, False, False, 0)
                 if self.loading:
-                    self.root.pack_start(self.loading_row("Chargement des sessions…"), False, False, 0)
+                    self.root.pack_start(self.loading_row(tr("Chargement des sessions…", "Loading sessions…")), False, False, 0)
                 elif not self.sessions:
-                    self.root.pack_start(self.label("Aucune session Claude ouverte", "label", "dim"), False, False, 0)
+                    self.root.pack_start(self.label(tr("Aucune session Claude ouverte", "No Claude session open"), "label", "dim", xalign=0.5), False, False, 0)
                 for s in self.sessions:
                     self.root.pack_start(self.session_card(s, now), False, False, 0)
 
@@ -1578,12 +1719,12 @@ def run_gui():
             line = Gtk.Box(spacing=6)
             line.pack_start(self.dot(status_cls), False, False, 0)
             line.pack_start(self.label(s["project"], "label", "bold", ellipsize=False), False, False, 0)
-            line.pack_start(self.label(STATUS_LABELS.get(s["status"], s["status"]), "small", status_cls, ellipsize=False), False, False, 0)
+            line.pack_start(self.label(status_label(s["status"]), "small", status_cls, ellipsize=False), False, False, 0)
             stop = Gtk.Button(label="■")
             stop.get_style_context().add_class("flat")
             stop.get_style_context().add_class("stop")
             stop.set_valign(Gtk.Align.CENTER)
-            stop.set_tooltip_text("Arrêter cette session")
+            stop.set_tooltip_text(tr("Arrêter cette session", "Stop this session"))
             stop.connect("clicked", lambda *_: self.confirm_stop(s))
             line.pack_end(stop, False, False, 0)
             line.pack_end(self.label(fmt_age(s["updated"], now), "small", "dim", ellipsize=False), False, False, 0)
@@ -1594,10 +1735,21 @@ def run_gui():
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
             card.get_style_context().add_class("card")
             card.pack_start(self.session_line(s, now), False, False, 0)
+            g = s["git"]
+            if g:
+                line = Gtk.Box(spacing=5)
+                line.pack_start(self.label("⎇ " + g["branch"], "small", "dim"), False, False, 0)
+                if g["files"]:
+                    line.pack_start(self.label("· " + fmt_files(g["files"]), "small", "dim", ellipsize=False), False, False, 0)
+                if g["added"]:
+                    line.pack_start(self.label(f"+{g['added']}", "small", "dot-busy", ellipsize=False), False, False, 0)
+                if g["removed"]:
+                    line.pack_start(self.label(f"−{g['removed']}", "small", "removed", ellipsize=False), False, False, 0)
+                card.pack_start(line, False, False, 0)
             if s["title"]:
-                card.pack_start(self.label(s["title"], "label", "dim"), False, False, 0)
+                card.pack_start(self.label(s["title"], "session-title"), False, False, 0)
             if s["activity"]:
-                card.pack_start(self.label(s["activity"], "label"), False, False, 0)
+                card.pack_start(self.label(s["activity"], "label", "dim"), False, False, 0)
             for a in s["agents"]:
                 row = Gtk.Box(spacing=5)
                 row.set_margin_start(6)
