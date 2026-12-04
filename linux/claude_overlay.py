@@ -14,6 +14,8 @@ from pathlib import Path
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
 PROJECTS_DIR = CLAUDE_DIR / "projects"
 SESSIONS_DIR = CLAUDE_DIR / "sessions"
+REPO_DIR = Path(__file__).resolve().parent.parent
+STARTED_COMMIT = subprocess.run(["git", "-C", str(REPO_DIR), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
 CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "claude-overlay" / "config.json"
 
 QUOTA_LABELS = {
@@ -624,16 +626,13 @@ def run_gui():
             dialog.destroy()
 
         def update_from_github(self, *_, silent=False):
-            repo = Path(__file__).resolve().parent.parent
-
             def git(*args):
-                return subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+                return subprocess.run(["git", "-C", str(REPO_DIR), *args], capture_output=True, text=True)
 
             def work():
-                before = git("rev-parse", "HEAD").stdout.strip()
                 pull = git("-c", "pull.rebase=false", "pull", "--ff-only")
-                after = git("rev-parse", "HEAD").stdout.strip()
-                GLib.idle_add(self.update_done, pull.returncode == 0, before != after, (pull.stdout + pull.stderr)[-1500:], silent)
+                head = git("rev-parse", "HEAD").stdout.strip()
+                GLib.idle_add(self.update_done, pull.returncode == 0, head != STARTED_COMMIT, (pull.stdout + pull.stderr)[-1500:], silent)
 
             threading.Thread(target=work, daemon=True).start()
 

@@ -905,22 +905,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             return
         }
+        let built = Bundle.main.object(forInfoDictionaryKey: "ClaudeOverlayCommit") as? String ?? ""
         updateItem.title = "Mise à jour…"
         updateItem.action = nil
         let script = """
         set -e
         cd "$1"
-        before=$(git rev-parse HEAD)
         git -c pull.rebase=false pull --ff-only 2>&1
-        after=$(git rev-parse HEAD)
-        if [ "$before" = "$after" ]; then echo __UP_TO_DATE__; exit 0; fi
+        if [ "$(git rev-parse HEAD)" = "$2" ]; then echo __UP_TO_DATE__; exit 0; fi
         ./macos/build.sh 2>&1
         echo __UPDATED__
         """
         DispatchQueue.global().async {
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            p.arguments = ["-c", script, "update", repo]
+            p.arguments = ["-c", script, "update", repo, built]
             let pipe = Pipe()
             p.standardOutput = pipe
             p.standardError = pipe
