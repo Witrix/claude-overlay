@@ -212,6 +212,7 @@ final class Store: ObservableObject {
     @Published var caffeinated = false
     @Published var language = english
     var stopSession: ((SessionRow) -> Void)?
+    var stopIdle: (([SessionRow]) -> Void)?
     var toggleCaffeinate: (() -> Void)?
 }
 
@@ -995,6 +996,13 @@ func statusColor(_ s: String) -> Color {
     }
 }
 
+let idleAfter: TimeInterval = 3600
+
+// Sessions waiting for nothing: not working, and no activity for an hour.
+func idleSessions(_ sessions: [SessionRow], now: Date) -> [SessionRow] {
+    sessions.filter { $0.status != "busy" && now.timeIntervalSince($0.updated) > idleAfter }
+}
+
 func statusLabel(_ s: String) -> String {
     switch s {
     case "busy": return t("travaille", "working")
@@ -1087,17 +1095,17 @@ struct CaffeinateRow: View {
         HStack(spacing: 8) {
             Button(action: newSession) {
                 HStack(spacing: 5) {
-                    Image(systemName: "plus").font(.system(size: 12, weight: .bold))
-                    Text(t("Nouvelle session", "New session")).font(.system(size: 12, weight: .semibold))
+                    Image(systemName: "plus").font(.system(size: 12))
+                    Text(t("Nouvelle session", "New session")).font(.system(size: 12, weight: .medium))
                         .lineLimit(1).truncationMode(.tail)
                 }
                 .padding(.horizontal, 10).padding(.vertical, 6)
                 .frame(maxWidth: .infinity)
-                .background(Capsule().fill(Color.accentColor.opacity(0.85)))
+                .background(Capsule().fill(Color.white.opacity(0.08)))
                 .contentShape(Capsule())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(Color.white)
+            .foregroundStyle(Color.primary)
             .help(t("Ouvrir Claude Code dans un dossier", "Open Claude Code in a folder"))
             Button(action: toggle) {
                 HStack(spacing: 5) {
@@ -1282,6 +1290,22 @@ struct OverlayView: View {
                         .frame(maxWidth: .infinity)
                 }
                 ForEach(store.sessions) { SessionView(s: $0, now: store.now, onStop: { store.stopSession?($0) }) }
+                let idle = idleSessions(store.sessions, now: store.now)
+                if !idle.isEmpty {
+                    Button { store.stopIdle?(idle) } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "xmark.circle").font(.system(size: 12))
+                            Text(t("Fermer les sessions inactives depuis 1 h (\(idle.count))", "Close the sessions idle for 1 h (\(idle.count))"))
+                                .font(.system(size: 12, weight: .medium)).lineLimit(1).truncationMode(.tail)
+                        }
+                        .padding(.horizontal, 10).padding(.vertical, 6)
+                        .frame(maxWidth: .infinity)
+                        .background(Capsule().fill(Color.white.opacity(0.08)))
+                        .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(idle.map { "\($0.project) — \(fmtAge($0.updated, store.now))" }.joined(separator: "\n"))
+                }
             }
         }
         .id(store.language)
@@ -1366,6 +1390,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildMenu()
 
         store.stopSession = { [weak self] in self?.confirmStop($0) }
+        store.stopIdle = { [weak self] in self?.confirmStopIdle($0) }
         store.toggleCaffeinate = { [weak self] in self?.toggleCaffeinate() }
         loadCachedQuotas()
         relayout()
@@ -1884,6 +1909,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         tick()
     }
 
+    func confirmStopIdle(_ sessions: [SessionRow]) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = t("Fermer \(sessions.count) session(s) inactive(s) ?", "Close \(sessions.count) idle session(s)?")
+        let now = Date()
+        alert.informativeText = sessions.map { "• \($0.project)\($0.title.isEmpty ? "" : " — " + shorten($0.title, 50)) (\(fmtAge($0.updated, now)))" }.joined(separator: "\n")
+            + "\n\n" + t("Leurs processus Claude Code et leurs agents seront arrêtés.", "Their Claude Code processes and agents will be stopped.")
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: t("Fermer", "Close"))
+        alert.addButton(withTitle: t("Annuler", "Cancel"))
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let failed = sessions.filter { kill($0.pid, SIGTERM) != 0 }.map(\.project)
+        if !failed.isEmpty { showAlert(t("Impossible d'arrêter certaines sessions", "Could not stop some sessions"), failed.joined(separator: ", ")) }
+        tick()
+    }
+
     @objc func updateFromGitHub() {
         runUpdate(silent: false)
     }
@@ -2133,6 +2174,11 @@ if CommandLine.arguments.contains("--dump") {
     precondition(vscodeOpenURL(prompt: "/s a+b & c=é")?.absoluteString == "vscode://anthropic.claude-code/open?prompt=%2Fs%20a%2Bb%20%26%20c%3D%C3%A9")
     precondition(vscodeOpenURL(prompt: "")?.absoluteString == "vscode://anthropic.claude-code/open")
     precondition(desktopOpenURL(dir: "/r x", prompt: "hi")?.absoluteString == "claude://code/new?folder=%2Fr%20x&q=hi")
+    let row = { (status: String, age: TimeInterval) in
+        SessionRow(id: status + "\(age)", name: "", project: "p", status: status, title: "", activity: "", updated: Date(timeIntervalSinceNow: -age),
+                   tokens5h: 0, pid: 1, agents: [], cwd: "/", sessionId: "", inExtension: false, git: nil)
+    }
+    precondition(idleSessions([row("idle", 4000), row("busy", 4000), row("idle", 100)], now: Date()).map(\.id) == ["idle4000.0"])
     precondition(orderFolders(["/a", "/b", "/c"], defaultFolder: "/d", last: "/b", exists: { _ in true }) == ["/d", "/a", "/b", "/c"])
     precondition(orderFolders(["/a", "/b", "/c"], defaultFolder: "/c", last: "/b", exists: { _ in true }) == ["/c", "/a", "/b"])
     precondition(orderFolders(["/a", "/b"], defaultFolder: "/gone", last: "/b", exists: { _ in false }) == ["/b", "/a"])

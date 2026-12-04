@@ -754,16 +754,37 @@ def run_gui(smoke=False):
                     icon="warning", parent=self.root):
                 return
             try:
-                if WIN:
-                    # Windows has no SIGTERM: this ends the process tree at once, without a clean shutdown
-                    done = subprocess.run(["taskkill", "/PID", str(s["pid"]), "/T", "/F"], capture_output=True, text=True,
-                                          errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
-                    if done.returncode != 0:
-                        raise OSError(done.stderr.strip() or done.stdout.strip() or f"taskkill: code {done.returncode}")
-                else:
-                    os.kill(s["pid"], signal.SIGTERM)
+                self.stop_process(s["pid"])
             except OSError as e:
                 messagebox.showerror(tr("Impossible d'arrêter la session", "Could not stop the session"), str(e), parent=self.root)
+            self.tick(reschedule=False)
+
+        def stop_process(self, pid):
+            if WIN:
+                # Windows has no SIGTERM: this ends the process tree at once, without a clean shutdown
+                done = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, text=True,
+                                      errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+                if done.returncode != 0:
+                    raise OSError(done.stderr.strip() or done.stdout.strip() or f"taskkill: code {done.returncode}")
+            else:
+                os.kill(pid, signal.SIGTERM)
+
+        def confirm_stop_idle(self, sessions):
+            now = time.time()
+            lines = "\n".join(f"• {s['project']}" + (f" — {core.shorten(s['title'], 50)}" if s["title"] else "") + f" ({core.fmt_age(s['updated'], now)})" for s in sessions)
+            if not messagebox.askokcancel(
+                    tr(f"Fermer {len(sessions)} session(s) inactive(s) ?", f"Close {len(sessions)} idle session(s)?"),
+                    lines + "\n\n" + tr("Leurs processus Claude Code et leurs agents seront arrêtés.", "Their Claude Code processes and agents will be stopped."),
+                    icon="warning", parent=self.root):
+                return
+            failed = []
+            for s in sessions:
+                try:
+                    self.stop_process(s["pid"])
+                except OSError:
+                    failed.append(s["project"])
+            if failed:
+                messagebox.showerror(tr("Impossible d'arrêter certaines sessions", "Could not stop some sessions"), ", ".join(failed), parent=self.root)
             self.tick(reschedule=False)
 
         def in_thread(self, work, done):
@@ -999,7 +1020,7 @@ def run_gui(smoke=False):
                 actions.columnconfigure((0, 1), weight=1, uniform="actions")
                 half = (self.width - self.px(8)) // 2 - 2 * self.px(10)
                 create = self.button(actions, "+ " + tr("Nouvelle session", "New session"), lambda: self.session_dialog(None), "bold", half)
-                create.configure(bg=BLUE, fg="#ffffff", padx=self.px(10), pady=self.px(5), anchor="center")
+                create.configure(bg=CARD, fg=FG, padx=self.px(10), pady=self.px(5), anchor="center")
                 create.grid(row=0, column=0, sticky="ew", padx=(0, self.px(4)))
                 pill = self.button(actions, "☕ " + (tr("Écran maintenu allumé", "Screen kept on") if self.awake else tr("Garder l'écran allumé", "Keep the screen on")),
                                    self.toggle_awake, "bold", half)
@@ -1011,6 +1032,12 @@ def run_gui(smoke=False):
                     L(body, tr("Aucune session Claude ouverte", "No Claude session open"), "label", DIM).pack(pady=(self.px(8), 0))
                 for s in self.sessions:
                     self.session_card(body, s, now).pack(fill="x", pady=(self.px(8), 0))
+                idle = core.idle_sessions(self.sessions, now)
+                if idle:
+                    close = self.button(body, "✕ " + tr(f"Fermer les sessions inactives depuis 1 h ({len(idle)})", f"Close the sessions idle for 1 h ({len(idle)})"),
+                                        lambda: self.confirm_stop_idle(idle), "bold", self.width - 2 * self.px(10))
+                    close.configure(bg=CARD, fg=FG, padx=self.px(10), pady=self.px(5), anchor="center")
+                    close.pack(fill="x", pady=(self.px(8), 0))
 
             body.pack(padx=1, pady=1)
             if self.body:

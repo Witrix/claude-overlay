@@ -933,6 +933,14 @@ def quota_level(p):
     return "high" if p >= 90 else "mid" if p >= 70 else "low"
 
 
+IDLE_AFTER = 3600
+
+
+def idle_sessions(sessions, now):
+    """Sessions waiting for nothing: not working, and no activity for an hour."""
+    return [s for s in sessions if s["status"] != "busy" and now - s["updated"] > IDLE_AFTER]
+
+
 def status_label(status):
     return {"busy": tr("travaille", "working"), "idle": tr("en attente", "waiting")}.get(status, status)
 
@@ -992,6 +1000,8 @@ def dump():
     assert vscode_url("/s a+b & c=é") == "vscode://anthropic.claude-code/open?prompt=%2Fs%20a%2Bb%20%26%20c%3D%C3%A9"
     assert vscode_url("") == "vscode://anthropic.claude-code/open"
     assert desktop_url("/r x", "hi") == "claude://code/new?folder=%2Fr%20x&q=hi"
+    assert [s["pid"] for s in idle_sessions([{"pid": 1, "status": "idle", "updated": 0}, {"pid": 2, "status": "busy", "updated": 0},
+                                             {"pid": 3, "status": "idle", "updated": 3000}], 4000)] == [1]
     assert order_folders(["/a", "/b", "/c"], "/", "/b") == ["/", "/a", "/b", "/c"]
     assert order_folders(["/a", "/b"], "/gone-for-good", "/b") == ["/b", "/a"] and order_folders(["/a"], None, None) == ["/a"]
     assert herdr_pane_id('{"id": "1", "result": {"root_pane": {"pane_id": "p_3"}}}') == "p_3" and herdr_pane_id("error") is None
@@ -1051,7 +1061,6 @@ window { background-color: transparent; }
 .stop { font-size: 8px; padding: 0 2px; }
 .pill { background: rgba(255, 255, 255, 0.08); border: none; box-shadow: none; border-radius: 14px; padding: 6px 10px;
   color: #eee; font-size: 12px; min-height: 0; }
-.create { background: rgba(10, 132, 255, 0.85); color: #fff; border: none; box-shadow: none; border-radius: 14px; padding: 6px 10px; font-weight: bold; font-size: 12px; min-height: 0; }
 .pill-on { background: rgba(255, 159, 10, 0.3); color: #ff9f0a; }
 progressbar trough { min-height: 5px; border-radius: 3px; background-color: rgba(255, 255, 255, 0.12); border: none; }
 progressbar progress { min-height: 5px; border-radius: 3px; border: none; }
@@ -1707,6 +1716,26 @@ def run_gui():
                 self.show_message(Gtk.MessageType.ERROR, tr("Impossible d'arrêter la session", "Could not stop the session"), str(e))
             self.tick()
 
+        def confirm_stop_idle(self, sessions):
+            now = time.time()
+            dialog = Gtk.MessageDialog(transient_for=self.win, message_type=Gtk.MessageType.WARNING, buttons=Gtk.ButtonsType.OK_CANCEL,
+                                       text=tr(f"Fermer {len(sessions)} session(s) inactive(s) ?", f"Close {len(sessions)} idle session(s)?"))
+            dialog.format_secondary_text("\n".join(f"• {s['project']}" + (f" — {shorten(s['title'], 50)}" if s["title"] else "") + f" ({fmt_age(s['updated'], now)})" for s in sessions)
+                                         + "\n\n" + tr("Leurs processus Claude Code et leurs agents seront arrêtés.", "Their Claude Code processes and agents will be stopped."))
+            answer = dialog.run()
+            dialog.destroy()
+            if answer != Gtk.ResponseType.OK:
+                return
+            failed = []
+            for s in sessions:
+                try:
+                    os.kill(s["pid"], signal.SIGTERM)
+                except OSError:
+                    failed.append(s["project"])
+            if failed:
+                self.show_message(Gtk.MessageType.ERROR, tr("Impossible d'arrêter certaines sessions", "Could not stop some sessions"), ", ".join(failed))
+            self.tick()
+
         def show_message(self, kind, title, text):
             dialog = Gtk.MessageDialog(transient_for=self.win, message_type=kind, buttons=Gtk.ButtonsType.OK, text=title)
             dialog.format_secondary_text(text)
@@ -1907,7 +1936,7 @@ def run_gui():
                                               "Keep the screen from sleeping while the overlay runs"))
                 pill.connect("clicked", self.toggle_awake)
                 create = Gtk.Button(label="+ " + tr("Nouvelle session", "New session"))
-                create.get_style_context().add_class("create")
+                create.get_style_context().add_class("pill")
                 create.set_tooltip_text(tr("Ouvrir Claude Code dans un dossier", "Open Claude Code in a folder"))
                 create.connect("clicked", lambda *_: self.session_dialog(None))
                 actions = Gtk.Box(spacing=8, homogeneous=True)
@@ -1921,6 +1950,14 @@ def run_gui():
                     self.root.pack_start(self.label(tr("Aucune session Claude ouverte", "No Claude session open"), "label", "dim", xalign=0.5), False, False, 0)
                 for s in self.sessions:
                     self.root.pack_start(self.session_card(s, now), False, False, 0)
+                idle = idle_sessions(self.sessions, now)
+                if idle:
+                    close = Gtk.Button(label="✕ " + tr(f"Fermer les sessions inactives depuis 1 h ({len(idle)})", f"Close the sessions idle for 1 h ({len(idle)})"))
+                    close.get_style_context().add_class("pill")
+                    close.get_child().set_ellipsize(3)
+                    close.set_tooltip_text("\n".join(f"{s['project']} — {fmt_age(s['updated'], now)}" for s in idle))
+                    close.connect("clicked", lambda *_, idle=idle: self.confirm_stop_idle(idle))
+                    self.root.pack_start(close, False, False, 0)
 
             self.root.show_all()
             _, natural = self.win.get_preferred_size()

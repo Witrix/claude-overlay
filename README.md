@@ -197,6 +197,9 @@ The key is only sent to `https://api.linear.app/graphql`.
 
 Other behaviours:
 
+- **Close idle sessions**: when some sessions have done nothing for more than an hour (not working,
+  no activity), a **Fermer les sessions inactives depuis 1 h** button shows under the session list.
+  It lists them and asks before it stops their Claude Code processes, like each session's stop button.
 - **Click a session** to bring its app to the front. VS Code opens the window of the session's
   folder, and the session's own tab when it runs in the Claude extension; Terminal and other apps
   are raised, not the exact tab.
