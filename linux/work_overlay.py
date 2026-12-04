@@ -901,6 +901,8 @@ def run_gui():
                 self.quota_updated = cached["updated"]
                 self.next_quota = cached["updated"] + QUOTA_INTERVAL
             self.sessions = []
+            self.loading = True
+            self.quota_loading = False
             self.artifact_scanner = ArtifactScanner()
             self.artifacts = []
             self.linear = None
@@ -970,6 +972,7 @@ def run_gui():
 
             if not (self.indicator and self.config.get("hidden")):
                 self.win.show_all()
+            threading.Thread(target=self.first_scan, daemon=True).start()
             self.tick()
             self.update_from_github(silent=True)
             GLib.timeout_add(1500, self.tick)
@@ -1418,9 +1421,30 @@ def run_gui():
                 self.quota_backoff = min(max(self.quota_backoff * 2, QUOTA_INTERVAL), 900)
                 self.next_quota = now + max(retry_after or 0, self.quota_backoff)
             self.quota_error = err
+            self.quota_loading = False
             self.update_indicator()
             self.render()
             return False
+
+        def first_scan(self):
+            now = time.time()
+            self.ledger.scan()
+            GLib.idle_add(self.first_scan_done, self.scanner.scan(self.ledger, now))
+
+        def first_scan_done(self, sessions):
+            self.sessions = sessions
+            self.loading = False
+            self.render()
+            return False
+
+        def loading_row(self, text):
+            line = Gtk.Box(spacing=6)
+            line.set_halign(Gtk.Align.CENTER)
+            spinner = Gtk.Spinner()
+            spinner.start()
+            line.pack_start(spinner, False, False, 0)
+            line.pack_start(self.label(text, "label", "dim", ellipsize=False), False, False, 0)
+            return line
 
         def tick(self):
             now = time.time()
@@ -1435,14 +1459,16 @@ def run_gui():
                 threading.Thread(target=extras, daemon=True).start()
             if now >= self.next_quota:
                 self.next_quota = now + 3600
+                self.quota_loading = True
 
                 def work():
                     rows, err, retry_after = self.quotas.fetch()
                     GLib.idle_add(self.quota_done, rows, err, retry_after)
 
                 threading.Thread(target=work, daemon=True).start()
-            self.ledger.scan()
-            self.sessions = self.scanner.scan(self.ledger, now)
+            if not self.loading:
+                self.ledger.scan()
+                self.sessions = self.scanner.scan(self.ledger, now)
             self.render()
             return True
 
@@ -1481,10 +1507,13 @@ def run_gui():
             toggle.set_tooltip_text("Déplier" if collapsed else "Réduire")
             toggle.connect("clicked", self.toggle_collapsed)
             header.pack_end(toggle, False, False, 0)
-            totals = f"5h {fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {fmt_tokens(self.ledger.total(start_of_day))}"
+            totals = "" if self.loading else (
+                f"5h {fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {fmt_tokens(self.ledger.total(start_of_day))}")
             header.pack_end(self.label(totals, "small", "dim", ellipsize=False), False, False, 0)
             self.root.pack_start(header, False, False, 0)
 
+            if collapsed and self.loading:
+                self.root.pack_start(self.loading_row("Chargement des sessions…"), False, False, 0)
             if collapsed and self.sessions:
                 for s in self.sessions[:COMPACT_SESSIONS]:
                     line = self.session_line(s, now)
@@ -1509,7 +1538,12 @@ def run_gui():
                     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
                     line = Gtk.Box(spacing=6)
                     line.pack_start(self.label(q["label"], "label", "bold", ellipsize=False), False, False, 0)
-                    line.pack_end(self.label(fmt_reset(q["resets_at"], now), "small", "dim", ellipsize=False), False, False, 0)
+                    if q["pct"] < 0 and self.quota_loading:
+                        spinner = Gtk.Spinner()
+                        spinner.start()
+                        line.pack_end(spinner, False, False, 0)
+                    else:
+                        line.pack_end(self.label(fmt_reset(q["resets_at"], now), "small", "dim", ellipsize=False), False, False, 0)
                     pct_text = "– %" if q["pct"] < 0 else f"{q['pct']:.0f} %"
                     line.pack_end(self.label(pct_text, "label", "bold", ellipsize=False), False, False, 0)
                     bar = Gtk.ProgressBar()
@@ -1528,7 +1562,9 @@ def run_gui():
                                       else "Empêcher la mise en veille de l'écran tant que l'overlay tourne")
                 pill.connect("clicked", self.toggle_awake)
                 self.root.pack_start(pill, False, False, 0)
-                if not self.sessions:
+                if self.loading:
+                    self.root.pack_start(self.loading_row("Chargement des sessions…"), False, False, 0)
+                elif not self.sessions:
                     self.root.pack_start(self.label("Aucune session Claude ouverte", "label", "dim"), False, False, 0)
                 for s in self.sessions:
                     self.root.pack_start(self.session_card(s, now), False, False, 0)

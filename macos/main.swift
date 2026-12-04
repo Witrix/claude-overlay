@@ -158,7 +158,9 @@ struct QuotaRow: Identifiable, Equatable, Codable {
 
 final class Store: ObservableObject {
     @Published var sessions: [SessionRow] = []
+    @Published var sessionsLoading = true
     @Published var quotas: [QuotaRow] = []
+    @Published var quotasLoading = false
     @Published var quotaError: String?
     @Published var quotaUpdated: Date?
     @Published var tokens5h = 0
@@ -886,16 +888,32 @@ struct PulseDot: View {
 let placeholderQuotas = [QuotaRow(id: "five_hour", label: "Session 5 h", pct: -1, resetsAt: nil),
                          QuotaRow(id: "seven_day", label: "Semaine", pct: -1, resetsAt: nil)]
 
+struct LoadingRow: View {
+    let text: String
+    var body: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.small).scaleEffect(0.7).frame(width: 12, height: 12)
+            Text(text).font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
 struct QuotaBar: View {
     let q: QuotaRow
     let now: Date
+    var loading = false
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(q.label).font(.system(size: 11, weight: .medium))
                 Spacer()
                 Text(q.pct < 0 ? "– %" : "\(Int(q.pct.rounded())) %").font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                Text(fmtReset(q.resetsAt, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+                if loading, q.pct < 0 {
+                    ProgressView().controlSize(.small).scaleEffect(0.6).frame(width: 12, height: 12)
+                } else {
+                    Text(fmtReset(q.resetsAt, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+                }
             }
             GeometryReader { g in
                 ZStack(alignment: .leading) {
@@ -1044,6 +1062,9 @@ struct OverlayView: View {
             }
             .padding(.vertical, -4)
             .padding(.trailing, -6)
+            if store.collapsed, store.sessionsLoading {
+                LoadingRow(text: "Chargement des sessions…")
+            }
             if store.collapsed, !store.sessions.isEmpty {
                 VStack(spacing: 4) {
                     ForEach(store.sessions.prefix(compactSessions)) {
@@ -1069,9 +1090,11 @@ struct OverlayView: View {
                     Text(store.quotaUpdated.map { "Quota d'il y a \(fmtAge($0, store.now)) · \(err)" } ?? "Quota indisponible · \(err)")
                         .font(.system(size: 10)).foregroundStyle(.orange)
                 }
-                ForEach(store.quotas.isEmpty ? placeholderQuotas : store.quotas) { QuotaBar(q: $0, now: store.now) }
+                ForEach(store.quotas.isEmpty ? placeholderQuotas : store.quotas) { QuotaBar(q: $0, now: store.now, loading: store.quotasLoading) }
                 CaffeinateRow(on: store.caffeinated, toggle: { store.toggleCaffeinate?() })
-                if store.sessions.isEmpty {
+                if store.sessionsLoading {
+                    LoadingRow(text: "Chargement des sessions…")
+                } else if store.sessions.isEmpty {
                     Text("Aucune session Claude ouverte").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 ForEach(store.sessions) { SessionView(s: $0, now: store.now, onStop: { store.stopSession?($0) }) }
@@ -1177,6 +1200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.stopSession = { [weak self] in self?.confirmStop($0) }
         store.toggleCaffeinate = { [weak self] in self?.toggleCaffeinate() }
         loadCachedQuotas()
+        relayout()
         tick()
         runUpdate(silent: true)
         Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.tick() }
@@ -1666,6 +1690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if now >= nextQuota {
             nextQuota = now.addingTimeInterval(3600)
+            store.quotasLoading = true
             queue.async {
                 self.quotas.fetch { rows, err, retryAfter in
                     DispatchQueue.main.async {
@@ -1680,6 +1705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             self.nextQuota = Date().addingTimeInterval(max(retryAfter ?? 0, self.quotaBackoff))
                         }
                         self.store.quotaError = err
+                        self.store.quotasLoading = false
                         self.relayout()
                     }
                 }
@@ -1693,6 +1719,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 self.store.now = now
                 if self.store.sessions != sessions { self.store.sessions = sessions }
+                if self.store.sessionsLoading { self.store.sessionsLoading = false }
                 self.store.tokens5h = t5
                 self.store.tokensToday = today
                 self.relayout()

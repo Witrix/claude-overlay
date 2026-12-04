@@ -307,6 +307,8 @@ def run_gui(smoke=False):
                 self.quota_updated = cached["updated"]
                 self.next_quota = cached["updated"] + core.QUOTA_INTERVAL
             self.sessions = []
+            self.loading = True
+            self.quota_loading = False
             self.artifact_scanner = core.ArtifactScanner()
             self.artifacts = []
             self.linear = None
@@ -356,8 +358,10 @@ def run_gui(smoke=False):
                 self.root.withdraw()
             self.root.update_idletasks()
             self.style_window()
+            self.in_thread(self.first_scan, self.first_scan_done)
             self.tick()
             self.pump()
+            self.spin()
             self.update_from_github(silent=True)
             if smoke:
                 self.root.after(3000, self.quit)
@@ -690,8 +694,27 @@ def run_gui(smoke=False):
                 self.quota_backoff = min(max(self.quota_backoff * 2, core.QUOTA_INTERVAL), 900)
                 self.next_quota = now + max(retry_after or 0, self.quota_backoff)
             self.quota_error = err
+            self.quota_loading = False
             self.update_tray()
             self.render()
+
+        def first_scan(self):
+            now = time.time()
+            self.ledger.scan()
+            return (self.scanner.scan(self.ledger, now),)
+
+        def first_scan_done(self, sessions):
+            self.sessions = sessions
+            self.loading = False
+            self.render()
+
+        def spin(self):
+            if self.loading or (self.quota_loading and not self.quota_rows):
+                self.render()
+                self.root.after(350, self.spin)
+
+        def loading_text(self, text):
+            return text + "." * (int(time.time() / 0.35) % 3 + 1)
 
         def notify_quotas(self, rows, now):
             steps = {q["id"]: quota_step(q["pct"]) for q in rows}
@@ -725,9 +748,11 @@ def run_gui(smoke=False):
                 self.in_thread(extras, self.extras_done)
             if now >= self.next_quota:
                 self.next_quota = now + 3600
+                self.quota_loading = True
                 self.in_thread(self.quotas.fetch, self.quota_done)
-            self.ledger.scan()
-            self.sessions = self.scanner.scan(self.ledger, now)
+            if not self.loading:
+                self.ledger.scan()
+                self.sessions = self.scanner.scan(self.ledger, now)
             self.render()
             if reschedule:
                 self.root.after(1500, self.tick)
@@ -787,13 +812,16 @@ def run_gui(smoke=False):
                 left.append(lambda p: L(p, f"· {len(busy)} actives", "label", DIM))
             if collapsed and self.awake:
                 left.append(lambda p: L(p, "☕", "label", ORANGE))
-            totals = f"5h {core.fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {core.fmt_tokens(self.ledger.total(start_of_day))}"
+            totals = "" if self.loading else (
+                f"5h {core.fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {core.fmt_tokens(self.ledger.total(start_of_day))}")
             self.row(body, left, [
                 lambda p: self.toggle_button(p, collapsed),
                 lambda p: self.button(p, "⋯", self.popup_menu),
                 lambda p: L(p, totals, "small", DIM),
             ])
 
+            if collapsed and self.loading:
+                L(body, self.loading_text("Chargement des sessions"), "label", DIM).pack(pady=(self.px(6), 0))
             if collapsed and self.sessions:
                 for s in self.sessions[:COMPACT_SESSIONS]:
                     line = tk.Frame(body, bg=CARD, padx=self.px(8), pady=self.px(4))
@@ -812,8 +840,9 @@ def run_gui(smoke=False):
                 for q in self.quota_rows or core.PLACEHOLDER_QUOTAS:
                     box = tk.Frame(body, bg=BG)
                     pct_text = "– %" if q["pct"] < 0 else f"{q['pct']:.0f} %"
+                    reset_text = self.loading_text("Chargement") if q["pct"] < 0 and self.quota_loading else core.fmt_reset(q["resets_at"], now)
                     self.row(box, [lambda p: L(p, q["label"], "bold")], [
-                        lambda p: L(p, core.fmt_reset(q["resets_at"], now), "small", DIM),
+                        lambda p: L(p, reset_text, "small", DIM),
                         lambda p: L(p, pct_text, "bold"),
                     ])
                     trough = tk.Frame(box, bg=TROUGH, height=self.px(5))
@@ -825,7 +854,9 @@ def run_gui(smoke=False):
                 pill = self.button(body, "☕ Écran maintenu allumé" if self.awake else "☕ Garder l'écran allumé", self.toggle_awake)
                 pill.configure(bg=AWAKE_BG if self.awake else CARD, fg=ORANGE if self.awake else FG, padx=self.px(10), pady=self.px(3))
                 pill.pack(pady=(self.px(8), 0))
-                if not self.sessions:
+                if self.loading:
+                    L(body, self.loading_text("Chargement des sessions"), "label", DIM).pack(pady=(self.px(8), 0))
+                elif not self.sessions:
                     L(body, "Aucune session Claude ouverte", "label", DIM).pack(fill="x", pady=(self.px(8), 0))
                 for s in self.sessions:
                     self.session_card(body, s, now).pack(fill="x", pady=(self.px(8), 0))
