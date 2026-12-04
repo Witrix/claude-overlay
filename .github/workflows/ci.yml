@@ -40,3 +40,15 @@ jobs:
         run: python3 -m py_compile linux/claude_overlay.py
       - name: Check the release stamp
         run: test "$(grep -c '^VERSION = "dev"$' linux/claude_overlay.py)" = 1
+      - name: Compile the Windows script
+        run: python3 -m py_compile windows/claude_overlay.py
+
+  windows:
+    name: Run Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the data layer
+        run: python windows/claude_overlay.py --dump
+      - name: Open the panel and the tray icon
+        run: python windows/claude_overlay.py --smoke

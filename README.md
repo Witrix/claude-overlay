@@ -1,6 +1,6 @@
 <img src="macos/icon/icon.png" width="128" alt="">
 
-# Claude overlay
+# Work overlay
 
 > This is a personal project, built for my own use and shared as is. It is not meant as a public
 > product: there is no support, things may break or change without notice, and the interface is in
@@ -12,6 +12,51 @@ A small always-on-top panel that shows what Claude Code is doing right now:
 - tokens used in the last 5 hours and today;
 - every open Claude Code session: project, status, title and last action;
 - the subagents each session is running, and what they are doing.
+
+## Install
+
+Each command block downloads the latest
+[release](https://github.com/Witrix/work-overlay/releases/latest) and starts the overlay. Claude
+Code must be installed and logged in. Once installed, the overlay offers its own updates (see
+[Updates](#updates)).
+
+**macOS** (14+, Apple silicon)
+
+```sh
+curl -LO https://github.com/Witrix/work-overlay/releases/latest/download/ClaudeOverlay.zip
+unzip ClaudeOverlay.zip && rm ClaudeOverlay.zip
+mv ClaudeOverlay.app /Applications/
+open /Applications/ClaudeOverlay.app
+```
+
+On first launch, allow access to `Claude Code-credentials` in the keychain. More in
+[macOS](#macos).
+
+**Linux** (Python 3 + GTK 3)
+
+Install the system packages listed in [Linux](#linux), then:
+
+```sh
+mkdir -p ~/work-overlay && cd ~/work-overlay
+curl -L https://github.com/Witrix/work-overlay/releases/latest/download/claude-overlay-linux.tar.gz | tar -xz
+python3 linux/claude_overlay.py
+```
+
+**Windows** (10 or 11, Python 3.9+), in PowerShell:
+
+```powershell
+mkdir $HOME\work-overlay; cd $HOME\work-overlay
+curl.exe -LO https://github.com/Witrix/work-overlay/releases/latest/download/claude-overlay-windows.tar.gz
+tar -xzf claude-overlay-windows.tar.gz
+pythonw windows\claude_overlay.py
+```
+
+More in [Windows](#windows).
+
+To start it at every login, tick **Lancer au démarrage** in the overlay's menu. To run it from the
+sources instead, clone the repository and follow the section of your platform.
+
+## How it works
 
 Quotas refresh every 5 minutes (slower when the API rate-limits). Each session has a stop button that
 ends its Claude Code process, after a confirmation. At launch, and from the menu (**Vérifier les
@@ -155,12 +200,46 @@ artifacts** and **Lancer un skill**, which work as on macOS (see above), with th
 install the "AppIndicator and KStatusNotifierItem Support" extension. KDE shows the icon and the menu
 but not the text: the quotas are in its tooltip.
 
+## Windows
+
+Python 3.9+ from python.org or the Microsoft Store, no other dependency (Windows 10 or 11). It
+follows Claude Code installed on Windows itself: sessions running inside WSL are not seen.
+
+```powershell
+pythonw windows\claude_overlay.py
+```
+
+`pythonw` starts it without a console window. Run it from a clone, or from
+`claude-overlay-windows.tar.gz` of the latest release (`tar -xzf` unpacks it): keep the `windows`
+and `linux` folders side by side, the Windows script loads the data code from the Linux one.
+
+The token is read from `%USERPROFILE%\.claude\.credentials.json`.
+
+Drag the panel to move it. The menu opens from the `⋯` button, a right-click on the panel or the
+icon in the notification area; a click on that icon shows or hides the panel, and its tooltip holds
+the quotas. Windows may keep the icon in the `^` overflow: drag it to the taskbar to pin it. The
+menu has the same entries as on Linux, with these differences:
+
+- **Clics à travers** lets clicks go through the panel to the window below. Untick it from the
+  icon's menu.
+- **Lancer au démarrage** writes a `ClaudeOverlay` value in the registry key
+  `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`; untick it to remove the value.
+- **Lancer un skill** opens PowerShell (`pwsh` when installed, else Windows PowerShell). With
+  Windows PowerShell 5.1, a `"` typed in the arguments does not reach the skill.
+- **Nettoyer les worktrees…** needs Git for Windows: it runs `clean-worktrees.sh` in Git Bash.
+- The stop button ends the session's process tree at once (`taskkill /T /F`): Windows has no
+  gentler signal for a console program.
+- A notification with a sound when a quota crosses 80 %, then 95 %. Windows shows it under
+  "Python".
+- The Linear key goes in `%APPDATA%\claude-overlay\config.json`, `"linear_api_key": "lin_api_…"`,
+  or in the `LINEAR_API_KEY` environment variable.
+
 ## Updates
 
-Every push to `main` that changes `macos/`, `linux/` or `clean-worktrees.sh` runs
+Every push to `main` that changes `macos/`, `linux/`, `windows/` or `clean-worktrees.sh` runs
 `.github/workflows/release.yml`. It picks the next version, builds the macOS app, packs the Linux
-script, signs both archives and publishes them as a GitHub release `vX.Y.Z` with generated notes.
-The release creates the tag: no version is committed to the repository.
+and Windows scripts, signs the three archives and publishes them as a GitHub release `vX.Y.Z` with
+generated notes. The release creates the tag: no version is committed to the repository.
 
 `release/next-version.sh` picks the version from the commits since the last tag. It raises the
 patch number when every commit starts with `fix:` or with a type that adds no feature (`chore:`,
@@ -171,8 +250,9 @@ from the Actions tab and type the version.
 The app compares its version with the latest release and, after you confirm, downloads the archive
 for its platform. It installs it only when the archive's Ed25519 signature matches the public key
 built into the app and the archive holds the announced version. The macOS app replaces its own
-bundle, wherever it is. The Linux script replaces itself and `clean-worktrees.sh`, so in a clone
-those two files change in your working copy.
+bundle, wherever it is. The Linux script replaces itself and `clean-worktrees.sh`, the Windows
+one also replaces its icon and the Linux script it loads, so in a clone those files change in your
+working copy.
 
 A build from the sources has the version `dev`: it does not check at launch, and the menu item
 offers the latest release.
@@ -185,9 +265,10 @@ put the public key in `updatePublicKey` (`macos/main.swift`) and `UPDATE_PUBLIC_
 
 ## Debug
 
-Both versions can print the current state to the terminal:
+Every version can print the current state to the terminal:
 
 ```sh
 macos/ClaudeOverlay.app/Contents/MacOS/ClaudeOverlay --dump
 python3 linux/claude_overlay.py --dump
+python windows\claude_overlay.py --dump
 ```
