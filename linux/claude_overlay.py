@@ -310,7 +310,7 @@ class ArtifactScanner:
 def list_skills():
     roots = [("anthropic-skills", CLAUDE_DIR / "skills")]
     try:
-        plugins = json.loads((CLAUDE_DIR / "plugins" / "installed_plugins.json").read_text()).get("plugins", {})
+        plugins = json.loads((CLAUDE_DIR / "plugins" / "installed_plugins.json").read_text(encoding="utf-8")).get("plugins", {})
     except (OSError, ValueError):
         plugins = {}
     for key, installs in plugins.items():
@@ -493,7 +493,7 @@ class SessionScanner:
             if age >= 600:
                 continue
             try:
-                m = json.loads(meta.read_text())
+                m = json.loads(meta.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             finished = m.get("finished")
@@ -516,7 +516,7 @@ class SessionScanner:
             return rows
         for f in SESSIONS_DIR.glob("*.json"):
             try:
-                o = json.loads(f.read_text())
+                o = json.loads(f.read_text(encoding="utf-8"))
             except (OSError, ValueError):
                 continue
             sid = o.get("sessionId")
@@ -555,7 +555,7 @@ class QuotaFetcher:
 
     def read_token(self):
         try:
-            o = json.loads((CLAUDE_DIR / ".credentials.json").read_text())
+            o = json.loads((CLAUDE_DIR / ".credentials.json").read_text(encoding="utf-8"))
             return (o.get("claudeAiOauth") or {}).get("accessToken")
         except (OSError, ValueError):
             return None

@@ -6,6 +6,7 @@ on:
     paths:
       - "macos/**"
       - "linux/**"
+      - "windows/**"
       - "clean-worktrees.sh"
   workflow_dispatch:
     inputs:
