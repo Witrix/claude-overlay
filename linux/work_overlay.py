@@ -396,7 +396,60 @@ def launch_target_label(target):
 
 def herdr_installed():
     home = Path.home()
-    return bool(shutil.which("herdr") or shutil.which("herdr", path=os.pathsep.join(str(home / d) for d in (".local/bin", ".cargo/bin", "bin"))))
+    return bool(herdr_app() or shutil.which("herdr") or shutil.which("herdr", path=os.pathsep.join(str(home / d) for d in (".local/bin", ".cargo/bin", "bin"))))
+
+
+def herdr_app():
+    """The herdr desktop app's command (herdr-app), which arranges the herdr-core terminals in spaces and tabs.
+    Without it, herdr is the terminal app and its herdr command."""
+    if sys.platform == "win32":
+        return None
+    home = Path.home()
+    return shutil.which("herdr-app") or shutil.which("herdr-app", path=os.pathsep.join(str(home / d) for d in (".local/bin", "bin")))
+
+
+def herdr_space_command(app, r, script, focus):
+    branch = r["branch"].split("/")[-1]
+    name = branch or os.path.basename(r["dir"].rstrip("/")) or "claude"
+    return [app, "do", "space.new", "--name", name, "--folder", r["dir"], "--argv", json.dumps(["bash", script]),
+            "--focus", "true" if focus else "false"]
+
+
+def herdr_terminal_in(environ):
+    """The herdr-core terminal (t7) a process runs in, from its NUL-separated environment."""
+    for entry in environ.split(b"\0"):
+        if entry.startswith(b"HC_TERMINAL_ID="):
+            return entry[15:].decode(errors="replace") or None
+    return None
+
+
+def herdr_terminal(pid):
+    try:
+        return herdr_terminal_in(Path(f"/proc/{pid}/environ").read_bytes())
+    except OSError:
+        return None
+
+
+def parent_pid(stat):
+    """The parent pid in /proc/<pid>/stat; the command name before it may hold spaces and parentheses."""
+    try:
+        return int(stat[stat.rindex(")") + 2:].split()[1])
+    except (ValueError, IndexError):
+        return 0
+
+
+def in_vscode(pid):
+    """Whether a process runs under VS Code: its terminal, or the Claude extension."""
+    seen = 0
+    while pid > 1 and seen < 40:
+        try:
+            if Path(f"/proc/{pid}/comm").read_text().strip() in ("code", "code-insiders"):
+                return True
+            pid = parent_pid(Path(f"/proc/{pid}/stat").read_text())
+        except OSError:
+            return False
+        seen += 1
+    return False
 
 
 def desktop_installed():
@@ -834,6 +887,10 @@ class SessionScanner:
                 "cwd": cwd,
                 "agents": agents,
                 "git": self.git.get(cwd, now),
+                "herdr": herdr_terminal(pid),
+                "vscode": in_vscode(pid),
+                "session_id": sid,
+                "in_extension": o.get("entrypoint") == "claude-vscode",
             })
         return sorted(rows, key=lambda r: (r["status"] != "busy", -r["updated"]))
 
@@ -1005,6 +1062,12 @@ def dump():
     assert order_folders(["/a", "/b", "/c"], "/", "/b") == ["/", "/a", "/b", "/c"]
     assert order_folders(["/a", "/b"], "/gone-for-good", "/b") == ["/b", "/a"] and order_folders(["/a"], None, None) == ["/a"]
     assert herdr_pane_id('{"id": "1", "result": {"root_pane": {"pane_id": "p_3"}}}') == "p_3" and herdr_pane_id("error") is None
+    assert herdr_space_command("h", launch_request("/r/app/", "x", "feat/myc-1"), "/s.sh", True) == [
+        "h", "do", "space.new", "--name", "myc-1", "--folder", "/r/app/", "--argv", '["bash", "/s.sh"]', "--focus", "true"]
+    assert herdr_space_command("h", launch_request("/r/app", ""), "/s", False)[4] == "app"
+    assert herdr_terminal_in(b"A=1\0HC_TERMINAL_ID=t1s\0B=2") == "t1s" and herdr_terminal_in(b"HC_TERMINAL_ID=\0") is None
+    assert herdr_terminal(os.getpid()) == os.environ.get("HC_TERMINAL_ID")
+    assert parent_pid("12 (a) b) S 34 12 12") == 34 and parent_pid("junk") == 0 and not in_vscode(1)
     assert pick_target("", "vscode") == "vscode" and pick_target("nope", None) == "terminal"
     assert pick_target("herdr", available=["terminal", "vscode"]) == "terminal" and "terminal" in available_targets()
     print("targets:", ", ".join(available_targets()))
@@ -1449,6 +1512,12 @@ def run_gui():
             def work():
                 for i, r in enumerate(requests):
                     try:
+                        if target == "herdr" and herdr_app():
+                            ran = subprocess.run(herdr_space_command(herdr_app(), r, self.write_script(session_script(r)), i == 0),
+                                                 capture_output=True, text=True, timeout=30)
+                            if ran.returncode or '"error"' in ran.stdout:
+                                fail("herdr", ran.stderr or ran.stdout)
+                            continue
                         if target == "herdr":
                             script = self.write_script(session_script(r))
                             created = subprocess.run(["bash", "-lc", f"herdr workspace create --cwd {shlex.quote(r['dir'])} "
@@ -1698,6 +1767,67 @@ def run_gui():
                 self.show_message(Gtk.MessageType.ERROR, tr("Impossible de garder l'écran allumé", "Could not keep the screen on"), e.message)
             self.render()
 
+        def session_clickable(self, widget, s):
+            """A click anywhere on a session (but its buttons) shows it in Herdr or VS Code. Other apps are left
+            alone: Wayland does not let the overlay raise another app's window."""
+            if s.get("herdr"):
+                hint, show = tr(f"Afficher dans Herdr ({s['herdr']})", f"Show in Herdr ({s['herdr']})"), lambda: self.show_in_herdr(s["herdr"])
+            elif s.get("vscode"):
+                hint, show = tr("Afficher dans VS Code", "Show in VS Code"), lambda: self.show_in_vscode(s)
+            else:
+                return widget
+            box = Gtk.EventBox()
+            box.add(widget)
+            if not widget.get_tooltip_text():
+                box.set_tooltip_text(hint)
+
+            def press(_w, event):
+                if event.button != 1 or event.type != Gdk.EventType.BUTTON_PRESS:
+                    return False
+                show()
+                return True
+
+            box.connect("button-press-event", press)
+            box.connect("realize", lambda w: w.get_window().set_cursor(Gdk.Cursor.new_from_name(w.get_display(), "pointer")))
+            return box
+
+        def show_in_vscode(self, s):
+            code = shutil.which("code")
+            if not code:
+                self.show_message(Gtk.MessageType.ERROR, tr("VS Code introuvable", "VS Code not found"), tr("La commande code n'est pas dans le PATH.", "The code command is not on the PATH."))
+                return
+
+            def work():
+                try:
+                    subprocess.Popen([code, s["cwd"]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                    if s.get("in_extension") and s.get("session_id"):
+                        # ponytail: the link goes to the frontmost VS Code window, so the folder's window gets a head start
+                        time.sleep(1)
+                        subprocess.Popen([code, "--open-url", "vscode://anthropic.claude-code/open?session=" + urllib.parse.quote(s["session_id"])],
+                                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except OSError as e:
+                    GLib.idle_add(self.show_message, Gtk.MessageType.ERROR, "VS Code", str(e))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def show_in_herdr(self, terminal):
+            app = herdr_app()
+            if not app:
+                self.show_message(Gtk.MessageType.ERROR, "Herdr", tr("herdr-app introuvable", "herdr-app not found"))
+                return
+
+            def work():
+                try:
+                    done = subprocess.run([app, "do", "agent.focus", "--terminal", terminal], capture_output=True, text=True, timeout=10)
+                    if done.returncode or '"error"' in done.stdout:
+                        return GLib.idle_add(self.show_message, Gtk.MessageType.ERROR, "Herdr", shorten(done.stderr or done.stdout, 300))
+                    # Without arguments herdr-app raises its window, or opens it when closed
+                    subprocess.Popen([app], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                except (OSError, subprocess.SubprocessError) as e:
+                    GLib.idle_add(self.show_message, Gtk.MessageType.ERROR, "Herdr", str(e))
+
+            threading.Thread(target=work, daemon=True).start()
+
         def confirm_stop(self, s):
             dialog = Gtk.MessageDialog(
                 transient_for=self.win,
@@ -1893,7 +2023,7 @@ def run_gui():
                     line.get_style_context().add_class("chip")
                     if s["title"]:
                         line.set_tooltip_text(s["title"])
-                    self.root.pack_start(line, False, False, 0)
+                    self.root.pack_start(self.session_clickable(line, s), False, False, 0)
                 if len(self.sessions) > COMPACT_SESSIONS:
                     extra = len(self.sessions) - COMPACT_SESSIONS
                     more = Gtk.Button(label=f"+ {extra} session{'s' if extra > 1 else ''}")
@@ -1949,7 +2079,7 @@ def run_gui():
                 elif not self.sessions:
                     self.root.pack_start(self.label(tr("Aucune session Claude ouverte", "No Claude session open"), "label", "dim", xalign=0.5), False, False, 0)
                 for s in self.sessions:
-                    self.root.pack_start(self.session_card(s, now), False, False, 0)
+                    self.root.pack_start(self.session_clickable(self.session_card(s, now), s), False, False, 0)
                 idle = idle_sessions(self.sessions, now)
                 if idle:
                     close = Gtk.Button(label="✕ " + tr(f"Fermer les sessions inactives depuis 1 h ({len(idle)})", f"Close the sessions idle for 1 h ({len(idle)})"))

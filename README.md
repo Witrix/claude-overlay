@@ -136,7 +136,8 @@ The same menu opens from the `⋯` button in the panel header. It also has:
 Pick the default in the menu → **Ouvrir les sessions dans**. It lists only what is installed on
 this computer (checked when the overlay starts): the terminal always, VS Code when it is installed
 (Linux and Windows: when the `code` command is on the PATH), the desktop app when it handles
-`claude://` links, herdr when the `herdr` command is found. A routine whose `open` names something
+`claude://` links, herdr when the `herdr` command is found (Linux: or the herdr desktop app's
+`herdr-app`). A routine whose `open` names something
 missing opens in the default instead.
 
 - **iTerm2** (macOS, the default when installed) or **Terminal** (the default otherwise; Linux: the
@@ -151,6 +152,8 @@ missing opens in the default instead.
   prompt filled in. The app asks you to confirm the folder each time; same limits as VS Code.
 - **herdr**: creates a workspace in [herdr](https://herdr.dev) for the folder and runs the session in
   it, with every option, as in a terminal. herdr must be running (start `herdr` first) and on the PATH.
+  On Linux, when the herdr desktop app is installed (`herdr-app` on the PATH or in `~/.local/bin`),
+  each session gets its own space in it instead, named after its branch (or its folder).
 
 With a branch, the overlay switches it or creates its worktree before it opens VS Code or the
 desktop app, so they open in the right folder.
@@ -317,6 +320,9 @@ artifacts**, **Lancer un skill**, **Nouvelle session…** (also the button under
   `LINEAR_API_KEY` environment variable.
 - routines are read from the same `~/.config/work-overlay/routines.json`, and the menu's
   **Routines** list refreshes within a minute of an edit.
+- clicking a session works for sessions in the herdr desktop app (it shows that session's terminal)
+  and in VS Code (as on macOS). Sessions in another terminal or the desktop app are not clickable:
+  Wayland does not let the overlay raise another app's window.
 
 The **Garder l'écran allumé** button under the quotas keeps the display awake until you click it
 again or quit the overlay. It asks the desktop through the `org.freedesktop.ScreenSaver` D-Bus
