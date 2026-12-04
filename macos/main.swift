@@ -17,33 +17,17 @@ struct Release {
     let assets: [String: URL]
 }
 
-final class RedirectGuard: NSObject, URLSessionTaskDelegate {
-    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
-                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
-        var next = request
-        if request.url?.host != task.originalRequest?.url?.host {
-            next.setValue(nil, forHTTPHeaderField: "Authorization")
-        }
-        completionHandler(next)
-    }
-}
-
 final class HTTPResult {
     var status = 0
     var data = Data()
 }
 
-let updateSession = URLSession(configuration: .ephemeral, delegate: RedirectGuard(), delegateQueue: nil)
-
-func httpGet(_ url: URL, accept: String, token: String?) -> HTTPResult {
+func httpGet(_ url: URL, accept: String) -> HTTPResult {
     var req = URLRequest(url: url, timeoutInterval: 60)
     req.setValue(accept, forHTTPHeaderField: "Accept")
-    if let token, url.host == "api.github.com" {
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
-    }
     let result = HTTPResult()
     let sem = DispatchSemaphore(value: 0)
-    updateSession.dataTask(with: req) { data, resp, _ in
+    URLSession.shared.dataTask(with: req) { data, resp, _ in
         result.status = (resp as? HTTPURLResponse)?.statusCode ?? 0
         result.data = data ?? Data()
         sem.signal()
@@ -65,12 +49,6 @@ func shell(_ script: String, _ args: [String]) -> (ok: Bool, output: String) {
     return (p.terminationStatus == 0, output)
 }
 
-func gitHubToken() -> String? {
-    let fill = shell("xcode-select -p >/dev/null 2>&1 || exit 1\nprintf 'protocol=https\\nhost=github.com\\n\\n' | GIT_TERMINAL_PROMPT=0 GCM_INTERACTIVE=never git credential fill 2>/dev/null", [])
-    guard fill.ok else { return nil }
-    return fill.output.split(separator: "\n").first { $0.hasPrefix("password=") }.map { String($0.dropFirst(9)) }
-}
-
 func isNewer(_ candidate: String, than current: String) -> Bool {
     let a = candidate.split(separator: ".").map { Int($0) ?? 0 }
     let b = current.split(separator: ".").map { Int($0) ?? 0 }
@@ -90,21 +68,16 @@ func validSignature(_ signature: Data, for data: Data) -> Bool {
     return key.isValidSignature(sig, for: data)
 }
 
-func latestRelease() -> (release: Release?, token: String?, error: String) {
+func latestRelease() -> (release: Release?, error: String) {
     let url = URL(string: "https://api.github.com/repos/\(updateRepo)/releases/latest")!
-    var token: String?
-    var r = httpGet(url, accept: "application/vnd.github+json", token: nil)
-    if [401, 403, 404].contains(r.status), let found = gitHubToken() {
-        token = found
-        r = httpGet(url, accept: "application/vnd.github+json", token: found)
-    }
+    let r = httpGet(url, accept: "application/vnd.github+json")
     guard r.status == 200,
           let o = try? JSONSerialization.jsonObject(with: r.data) as? [String: Any],
           let tag = o["tag_name"] as? String else {
         switch r.status {
-        case 0: return (nil, nil, "GitHub est injoignable.")
-        case 404: return (nil, nil, "Aucune release trouvée : rien n'est publié, ou le repo est privé et git n'a pas d'identifiants GitHub.")
-        default: return (nil, nil, "GitHub a répondu HTTP \(r.status).")
+        case 0: return (nil, "GitHub est injoignable.")
+        case 404: return (nil, "Aucune release publiée.")
+        default: return (nil, "GitHub a répondu HTTP \(r.status).")
         }
     }
     var assets: [String: URL] = [:]
@@ -114,15 +87,15 @@ func latestRelease() -> (release: Release?, token: String?, error: String) {
         }
     }
     let version = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
-    return (Release(version: version, notes: o["body"] as? String ?? "", assets: assets), token, "")
+    return (Release(version: version, notes: o["body"] as? String ?? "", assets: assets), "")
 }
 
-func installRelease(_ release: Release, token: String?, over bundle: URL) -> String? {
+func installRelease(_ release: Release, over bundle: URL) -> String? {
     guard let zipURL = release.assets["ClaudeOverlay.zip"], let sigURL = release.assets["ClaudeOverlay.zip.sig"] else {
         return "La release ne contient pas ClaudeOverlay.zip et sa signature."
     }
-    let zip = httpGet(zipURL, accept: "application/octet-stream", token: token)
-    let sig = httpGet(sigURL, accept: "application/octet-stream", token: token)
+    let zip = httpGet(zipURL, accept: "application/octet-stream")
+    let sig = httpGet(sigURL, accept: "application/octet-stream")
     guard zip.status == 200, sig.status == 200 else {
         return "Téléchargement impossible (HTTP \(zip.status) / \(sig.status))."
     }
@@ -1121,7 +1094,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 let bundle = Bundle.main.bundleURL
                 DispatchQueue.global().async {
-                    let error = installRelease(release, token: latest.token, over: bundle)
+                    let error = installRelease(release, over: bundle)
                     DispatchQueue.main.async {
                         finish()
                         if let error {

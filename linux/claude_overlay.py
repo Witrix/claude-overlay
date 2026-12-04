@@ -101,51 +101,19 @@ def ed25519_verify(public, message, signature):
     return (left[0] * right[2] - right[0] * left[2]) % p == 0 and (left[1] * right[2] - right[1] * left[2]) % p == 0
 
 
-class NoRedirect(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-def github_get(url, accept, token):
-    headers = {"Accept": accept}
-    if token and url.startswith("https://api.github.com/"):
-        headers["Authorization"] = f"Bearer {token}"
+def github_get(url, accept):
     try:
-        try:
-            with urllib.request.build_opener(NoRedirect).open(urllib.request.Request(url, headers=headers), timeout=30) as r:
-                return r.status, r.read()
-        except urllib.error.HTTPError as e:
-            location = e.headers.get("Location")
-            if e.code not in (301, 302, 303, 307, 308) or not location:
-                return e.code, b""
-            with urllib.request.urlopen(location, timeout=60) as r:
-                return r.status, r.read()
+        with urllib.request.urlopen(urllib.request.Request(url, headers={"Accept": accept}), timeout=60) as r:
+            return r.status, r.read()
     except urllib.error.HTTPError as e:
         return e.code, b""
     except (urllib.error.URLError, OSError, ValueError):
         return 0, b""
 
 
-def github_token():
-    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
-    try:
-        fill = subprocess.run(["git", "credential", "fill"], input="protocol=https\nhost=github.com\n\n",
-                              capture_output=True, text=True, env=env, timeout=15)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if fill.returncode != 0:
-        return None
-    return next((line[9:] for line in fill.stdout.splitlines() if line.startswith("password=")), None)
-
-
 def latest_release():
     url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
-    token = None
-    status, body = github_get(url, "application/vnd.github+json", None)
-    if status in (401, 403, 404):
-        token = github_token()
-        if token:
-            status, body = github_get(url, "application/vnd.github+json", token)
+    status, body = github_get(url, "application/vnd.github+json")
     try:
         o = json.loads(body) if status == 200 else None
         tag = o["tag_name"] if o else None
@@ -153,20 +121,20 @@ def latest_release():
         tag = None
     if not isinstance(tag, str):
         if status == 0:
-            return None, None, "GitHub est injoignable."
+            return None, "GitHub est injoignable."
         if status == 404:
-            return None, None, "Aucune release trouvée : rien n'est publié, ou le repo est privé et git n'a pas d'identifiants GitHub."
-        return None, None, f"GitHub a répondu HTTP {status}."
+            return None, "Aucune release publiée."
+        return None, f"GitHub a répondu HTTP {status}."
     assets = {a["name"]: a["url"] for a in o.get("assets") or [] if isinstance(a.get("name"), str) and isinstance(a.get("url"), str)}
-    return {"version": tag[1:] if tag.startswith("v") else tag, "notes": o.get("body") or "", "assets": assets}, token, ""
+    return {"version": tag[1:] if tag.startswith("v") else tag, "notes": o.get("body") or "", "assets": assets}, ""
 
 
-def install_release(release, token):
+def install_release(release):
     assets = release["assets"]
     if UPDATE_ARCHIVE not in assets or UPDATE_ARCHIVE + ".sig" not in assets:
         return f"La release ne contient pas {UPDATE_ARCHIVE} et sa signature."
-    status, archive = github_get(assets[UPDATE_ARCHIVE], "application/octet-stream", token)
-    sig_status, sig = github_get(assets[UPDATE_ARCHIVE + ".sig"], "application/octet-stream", token)
+    status, archive = github_get(assets[UPDATE_ARCHIVE], "application/octet-stream")
+    sig_status, sig = github_get(assets[UPDATE_ARCHIVE + ".sig"], "application/octet-stream")
     if status != 200 or sig_status != 200:
         return f"Téléchargement impossible (HTTP {status} / {sig_status})."
     try:
@@ -1096,7 +1064,7 @@ def run_gui():
             self.updating = True
             threading.Thread(target=lambda: GLib.idle_add(self.update_checked, *latest_release(), silent), daemon=True).start()
 
-        def update_checked(self, release, token, error, silent):
+        def update_checked(self, release, error, silent):
             self.updating = False
             if release is None:
                 if not silent:
@@ -1114,7 +1082,7 @@ def run_gui():
             if answer != Gtk.ResponseType.OK:
                 return False
             self.updating = True
-            threading.Thread(target=lambda: GLib.idle_add(self.update_installed, install_release(release, token)), daemon=True).start()
+            threading.Thread(target=lambda: GLib.idle_add(self.update_installed, install_release(release)), daemon=True).start()
             return False
 
         def update_installed(self, error):
