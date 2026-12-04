@@ -15,16 +15,16 @@ rm -rf dist
 mkdir -p dist/stage/linux dist/stage/windows
 
 VERSION=$VERSION ./macos/build.sh
-ditto -c -k --keepParent macos/ClaudeOverlay.app dist/ClaudeOverlay.zip
+ditto -c -k --keepParent macos/WorkOverlay.app dist/WorkOverlay.zip
 
-sed "s/^VERSION = \"dev\"\$/VERSION = \"$VERSION\"/" linux/claude_overlay.py > dist/stage/linux/claude_overlay.py
-grep -q "^VERSION = \"$VERSION\"\$" dist/stage/linux/claude_overlay.py
+sed "s/^VERSION = \"dev\"\$/VERSION = \"$VERSION\"/" linux/work_overlay.py > dist/stage/linux/work_overlay.py
+grep -q "^VERSION = \"$VERSION\"\$" dist/stage/linux/work_overlay.py
 cp clean-worktrees.sh dist/stage/
-chmod 755 dist/stage/linux/claude_overlay.py dist/stage/clean-worktrees.sh
-COPYFILE_DISABLE=1 tar -czf dist/claude-overlay-linux.tar.gz -C dist/stage linux/claude_overlay.py clean-worktrees.sh
-cp windows/claude_overlay.py windows/icon.ico dist/stage/windows/
-COPYFILE_DISABLE=1 tar -czf dist/claude-overlay-windows.tar.gz -C dist/stage windows/claude_overlay.py windows/icon.ico linux/claude_overlay.py clean-worktrees.sh
+chmod 755 dist/stage/linux/work_overlay.py dist/stage/clean-worktrees.sh
+COPYFILE_DISABLE=1 tar -czf dist/work-overlay-linux.tar.gz -C dist/stage linux/work_overlay.py clean-worktrees.sh
+cp windows/work_overlay.py windows/icon.ico dist/stage/windows/
+COPYFILE_DISABLE=1 tar -czf dist/work-overlay-windows.tar.gz -C dist/stage windows/work_overlay.py windows/icon.ico linux/work_overlay.py clean-worktrees.sh
 rm -rf dist/stage
 
-swift release/sign.swift dist/ClaudeOverlay.zip dist/claude-overlay-linux.tar.gz dist/claude-overlay-windows.tar.gz
+swift release/sign.swift dist/WorkOverlay.zip dist/work-overlay-linux.tar.gz dist/work-overlay-windows.tar.gz
 ls -l dist

@@ -91,8 +91,8 @@ func latestRelease() -> (release: Release?, error: String) {
 }
 
 func installRelease(_ release: Release, over bundle: URL) -> String? {
-    guard let zipURL = release.assets["ClaudeOverlay.zip"], let sigURL = release.assets["ClaudeOverlay.zip.sig"] else {
-        return "La release ne contient pas ClaudeOverlay.zip et sa signature."
+    guard let zipURL = release.assets["WorkOverlay.zip"], let sigURL = release.assets["WorkOverlay.zip.sig"] else {
+        return "La release ne contient pas WorkOverlay.zip et sa signature."
     }
     let zip = httpGet(zipURL, accept: "application/octet-stream")
     let sig = httpGet(sigURL, accept: "application/octet-stream")
@@ -106,12 +106,12 @@ func installRelease(_ release: Release, over bundle: URL) -> String? {
     do {
         let tmp = try fm.url(for: .itemReplacementDirectory, in: .userDomainMask, appropriateFor: bundle, create: true)
         defer { try? fm.removeItem(at: tmp) }
-        let zipFile = tmp.appendingPathComponent("ClaudeOverlay.zip")
+        let zipFile = tmp.appendingPathComponent("WorkOverlay.zip")
         try zip.data.write(to: zipFile)
         let unzip = shell("/usr/bin/ditto -x -k \"$1\" \"$2\" 2>&1", [zipFile.path, tmp.path])
-        let app = tmp.appendingPathComponent("ClaudeOverlay.app")
+        let app = tmp.appendingPathComponent("WorkOverlay.app")
         let info = NSDictionary(contentsOf: app.appendingPathComponent("Contents/Info.plist"))
-        guard unzip.ok, fm.fileExists(atPath: app.appendingPathComponent("Contents/MacOS/ClaudeOverlay").path) else {
+        guard unzip.ok, fm.fileExists(atPath: app.appendingPathComponent("Contents/MacOS/WorkOverlay").path) else {
             return "Archive illisible."
         }
         guard info?["CFBundleShortVersionString"] as? String == release.version else {
@@ -416,10 +416,12 @@ func issueBranch(linearBranch: String, title: String, labels: [String]) -> Strin
     return (isFix ? "fix/" : "feat/") + (linearBranch.split(separator: "/").last.map(String.init) ?? linearBranch)
 }
 
-let linearService = "claude-overlay-linear"
+let linearService = "work-overlay-linear"
 
 func fetchLinearIssues(done: @escaping ([LinearIssue]?) -> Void) {
-    let key = String(decoding: keychain(linearService), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    var stored = keychain(linearService)
+    if stored.isEmpty { stored = keychain("claude-overlay-linear") }
+    let key = String(decoding: stored, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
     guard !key.isEmpty else { return done(nil) }
     var req = URLRequest(url: URL(string: "https://api.linear.app/graphql")!)
     req.httpMethod = "POST"
@@ -460,7 +462,7 @@ final class QuotaFetcher {
         var req = URLRequest(url: URL(string: "https://api.anthropic.com/api/oauth/usage")!)
         req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         req.setValue("oauth-2025-04-20", forHTTPHeaderField: "anthropic-beta")
-        req.setValue("claude-overlay", forHTTPHeaderField: "User-Agent")
+        req.setValue("work-overlay", forHTTPHeaderField: "User-Agent")
         req.timeoutInterval = 15
         URLSession.shared.dataTask(with: req) { data, resp, err in
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -854,7 +856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var panel: NSPanel!
     var hosting: FirstMouseHostingView<OverlayView>!
     var statusItem: NSStatusItem!
-    let queue = DispatchQueue(label: "claude-overlay.scan")
+    let queue = DispatchQueue(label: "work-overlay.scan")
     let ledger = Ledger()
     let scanner = SessionScanner()
     let quotas = QuotaFetcher()
@@ -880,15 +882,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         panel.appearance = NSAppearance(named: .vibrantDark)
         panel.contentView = hosting
         panel.ignoresMouseEvents = UserDefaults.standard.bool(forKey: "clickThrough")
-        if !panel.setFrameUsingName("ClaudeOverlay"), let screen = NSScreen.main {
+        if !panel.setFrameUsingName("WorkOverlay"), let screen = NSScreen.main {
             let v = screen.visibleFrame
             panel.setFrameTopLeftPoint(NSPoint(x: v.maxX - 380, y: v.maxY - 20))
         }
-        panel.setFrameAutosaveName("ClaudeOverlay")
+        panel.setFrameAutosaveName("WorkOverlay")
         panel.orderFrontRegardless()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Claude overlay")
+        statusItem.button?.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "Work overlay")
         let menu = NSMenu()
         menu.addItem(withTitle: "Afficher / masquer", action: #selector(toggleVisible), keyEquivalent: "")
         clickThroughItem = menu.addItem(withTitle: "Clics traversants", action: #selector(toggleClickThrough), keyEquivalent: "")
@@ -1005,7 +1007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func runInTerminal(_ script: String) {
-        let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("claude-overlay-\(UUID().uuidString.prefix(8)).command")
+        let file = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("work-overlay-\(UUID().uuidString.prefix(8)).command")
         guard (try? script.write(to: file, atomically: true, encoding: .utf8)) != nil else { return }
         try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: file.path)
         NSWorkspace.shared.open(file)

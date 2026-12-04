@@ -20,22 +20,22 @@ REPO_DIR = HERE.parent
 WIN = sys.platform == "win32"
 
 # The data layer (sessions, quotas, tokens, artifacts, skills, Linear, updates) is the Linux script's.
-_spec = importlib.util.spec_from_file_location("claude_overlay_core", REPO_DIR / "linux" / "claude_overlay.py")
+_spec = importlib.util.spec_from_file_location("work_overlay_core", REPO_DIR / "linux" / "work_overlay.py")
 core = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(core)
 
-CONFIG_FILE = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "claude-overlay" / "config.json"
+CONFIG_FILE = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "work-overlay" / "config.json"
 core.CONFIG_FILE = CONFIG_FILE
-core.UPDATE_ARCHIVE = "claude-overlay-windows.tar.gz"
+core.UPDATE_ARCHIVE = "work-overlay-windows.tar.gz"
 core.UPDATE_FILES = {
-    "windows/claude_overlay.py": Path(__file__).resolve(),
+    "windows/work_overlay.py": Path(__file__).resolve(),
     "windows/icon.ico": HERE / "icon.ico",
-    "linux/claude_overlay.py": REPO_DIR / "linux" / "claude_overlay.py",
+    "linux/work_overlay.py": REPO_DIR / "linux" / "work_overlay.py",
     "clean-worktrees.sh": REPO_DIR / "clean-worktrees.sh",
 }
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-RUN_NAME = "ClaudeOverlay"
+RUN_NAME = "WorkOverlay"
 OTHER_FOLDER = "Autre dossier…"
 
 BG, CARD, BORDER, TROUGH = "#18181c", "#27272b", "#3a3a40", "#3a3a3f"
@@ -144,10 +144,10 @@ if WIN:
             cls = WNDCLASSW()
             cls.lpfnWndProc = self.proc
             cls.hInstance = instance
-            cls.lpszClassName = "ClaudeOverlayTray"
+            cls.lpszClassName = "WorkOverlayTray"
             if not user32.RegisterClassW(ctypes.byref(cls)):
                 raise ctypes.WinError(ctypes.get_last_error())
-            self.hwnd = user32.CreateWindowExW(0, cls.lpszClassName, "Claude overlay", 0, 0, 0, 0, 0, None, None, instance, None)
+            self.hwnd = user32.CreateWindowExW(0, cls.lpszClassName, "Work overlay", 0, 0, 0, 0, 0, None, None, instance, None)
             if not self.hwnd:
                 raise ctypes.WinError(ctypes.get_last_error())
             size = user32.GetSystemMetrics(49)
@@ -159,7 +159,7 @@ if WIN:
             self.data.uFlags = 0x7
             self.data.uCallbackMessage = self.MESSAGE
             self.data.hIcon = icon
-            self.data.szTip = "Claude overlay"
+            self.data.szTip = "Work overlay"
             if not shell32.Shell_NotifyIconW(0, ctypes.byref(self.data)):
                 user32.DestroyWindow(self.hwnd)
                 raise OSError("Shell_NotifyIcon failed")
@@ -312,7 +312,7 @@ def run_gui(smoke=False):
             self.body = None
 
             self.root = tk.Tk()
-            self.root.title("Claude overlay")
+            self.root.title("Work overlay")
             self.root.overrideredirect(True)
             self.root.attributes("-topmost", True)
             self.root.attributes("-alpha", 0.94)
@@ -551,7 +551,7 @@ def run_gui(smoke=False):
             if not WIN:
                 messagebox.showerror("Indisponible", "Le lancement dans un terminal n'existe que sous Windows.", parent=self.root)
                 return
-            fd, script = tempfile.mkstemp(prefix="claude-overlay-", suffix=".ps1")
+            fd, script = tempfile.mkstemp(prefix="work-overlay-", suffix=".ps1")
             # the BOM makes Windows PowerShell 5.1 read the file as UTF-8
             with os.fdopen(fd, "w", encoding="utf-8-sig", newline="") as f:
                 f.write(text)
@@ -693,7 +693,7 @@ def run_gui(smoke=False):
                 return
             now = time.time()
             lines = [f"{q['label']} : {q['pct']:.0f} % {core.fmt_reset(q['resets_at'], now)}" for q in self.quota_rows]
-            self.tray.set_tip("\n".join(lines) or "Claude overlay")
+            self.tray.set_tip("\n".join(lines) or "Work overlay")
 
         def extras_done(self, artifacts, issues):
             self.artifacts = artifacts

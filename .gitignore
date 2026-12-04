@@ -1,4 +1,4 @@
-ClaudeOverlay.app/
+*.app/
 .DS_Store
 __pycache__/
 dist/

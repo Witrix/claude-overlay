@@ -26,10 +26,10 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 VERSION = "dev"
 UPDATE_REPO = "Witrix/work-overlay"
 UPDATE_PUBLIC_KEY = "fMlBrVMV8y2LBfwMYPm1ChQGfmg6HfFxczQkEWa6e1c="
-UPDATE_ARCHIVE = "claude-overlay-linux.tar.gz"
-UPDATE_FILES = {"linux/claude_overlay.py": Path(__file__).resolve(), "clean-worktrees.sh": REPO_DIR / "clean-worktrees.sh"}
-AUTOSTART_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart" / "claude-overlay.desktop"
-CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "claude-overlay" / "config.json"
+UPDATE_ARCHIVE = "work-overlay-linux.tar.gz"
+UPDATE_FILES = {"linux/work_overlay.py": Path(__file__).resolve(), "clean-worktrees.sh": REPO_DIR / "clean-worktrees.sh"}
+AUTOSTART_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart" / "work-overlay.desktop"
+CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "work-overlay" / "config.json"
 
 QUOTA_LABELS = {
     "five_hour": "Session 5 h",
@@ -148,7 +148,7 @@ def install_release(release):
             files = {member: tar.extractfile(member).read() for member in UPDATE_FILES}
     except (tarfile.TarError, KeyError, AttributeError, OSError):
         return "Archive illisible."
-    if f'\nVERSION = "{release["version"]}"\n'.encode() not in files["linux/claude_overlay.py"]:
+    if f'\nVERSION = "{release["version"]}"\n'.encode() not in files["linux/work_overlay.py"]:
         return "L'archive ne correspond pas à la version annoncée."
     try:
         for member, target in UPDATE_FILES.items():
@@ -431,7 +431,7 @@ def set_autostart(enabled):
     exec_line = " ".join('"' + str(a).replace("\\", "\\\\").replace('"', '\\"') + '"' for a in (sys.executable, script))
     AUTOSTART_FILE.parent.mkdir(parents=True, exist_ok=True)
     AUTOSTART_FILE.write_text(
-        "[Desktop Entry]\nType=Application\nName=Claude overlay\n"
+        "[Desktop Entry]\nType=Application\nName=Work overlay\n"
         f"Exec={exec_line}\nPath={script.parent}\nX-GNOME-Autostart-enabled=true\nTerminal=false\n"
     )
 
@@ -570,7 +570,7 @@ class QuotaFetcher:
             headers={
                 "Authorization": f"Bearer {self.token}",
                 "anthropic-beta": "oauth-2025-04-20",
-                "User-Agent": "claude-overlay",
+                "User-Agent": "work-overlay",
             },
         )
         try:
@@ -769,7 +769,7 @@ def run_gui():
             provider.load_from_data(CSS)
             Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
 
-            self.win = Gtk.Window(title="Claude overlay")
+            self.win = Gtk.Window(title="Work overlay")
             screen = self.win.get_screen()
             visual = screen.get_rgba_visual()
             if visual:
@@ -814,12 +814,12 @@ def run_gui():
             self.indicator = None
             if app_indicator:
                 self.indicator = app_indicator.Indicator.new(
-                    "claude-overlay",
+                    "work-overlay",
                     str(icon_path) if icon_path.exists() else "starred-symbolic",
                     app_indicator.IndicatorCategory.APPLICATION_STATUS,
                 )
                 self.indicator.set_status(app_indicator.IndicatorStatus.ACTIVE)
-                self.indicator.set_title("Claude overlay")
+                self.indicator.set_title("Work overlay")
                 self.indicator.set_menu(self.build_menu(with_toggle=True))
             self.update_indicator()
 
@@ -990,7 +990,7 @@ def run_gui():
             self.run_in_terminal("#!/bin/bash\nbash " + " ".join(shlex.quote(str(x)) for x in [tool, *repos]) + "\n")
 
         def run_in_terminal(self, text):
-            fd, script = tempfile.mkstemp(prefix="claude-overlay-", suffix=".sh")
+            fd, script = tempfile.mkstemp(prefix="work-overlay-", suffix=".sh")
             with os.fdopen(fd, "w") as f:
                 f.write(text)
             os.chmod(script, 0o700)
@@ -1016,7 +1016,7 @@ def run_gui():
             text = " · ".join(f"{q['pct']:.0f}%" for q in shown) or "–"
             self.indicator.set_label(text, "100% · 100%")
             details = [f"{q['label']} : {q['pct']:.0f} % {fmt_reset(q['resets_at'], time.time())}" for q in self.quota_rows]
-            self.indicator.set_title("\n".join(details) or "Claude overlay")
+            self.indicator.set_title("\n".join(details) or "Work overlay")
 
         def toggle_autostart(self, item):
             enabled = item.get_active()
@@ -1195,7 +1195,8 @@ def run_gui():
                     self.root.pack_start(self.session_card(s, now), False, False, 0)
 
             self.root.show_all()
-            self.win.resize(1, 1)
+            _, natural = self.win.get_preferred_size()
+            self.win.resize(max(natural.width, 1), max(natural.height, 1))
 
         def session_card(self, s, now):
             card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
@@ -1237,7 +1238,21 @@ def run_gui():
     Gtk.main()
 
 
+def adopt_old_names():
+    old_config = CONFIG_FILE.parent.with_name("claude-overlay")
+    old_autostart = AUTOSTART_FILE.with_name("claude-overlay.desktop")
+    try:
+        if old_config.is_dir() and not CONFIG_FILE.parent.exists():
+            old_config.rename(CONFIG_FILE.parent)
+        if old_autostart.exists():
+            old_autostart.unlink()
+            set_autostart(True)
+    except OSError:
+        pass
+
+
 if __name__ == "__main__":
+    adopt_old_names()
     if "--dump" in sys.argv:
         dump()
     else:
