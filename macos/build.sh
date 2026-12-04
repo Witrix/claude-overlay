@@ -3,8 +3,7 @@ set -e
 cd "$(dirname "$0")"
 APP=ClaudeOverlay.app
 TMP=$(mktemp -d)/$APP
-REPO=$(cd .. && pwd)
-COMMIT=$(git -C "$REPO" rev-parse HEAD)
+VERSION=${VERSION:-dev}
 mkdir -p $TMP/Contents/MacOS $TMP/Contents/Resources
 cp icon/AppIcon.icns $TMP/Contents/Resources/
 cp ../clean-worktrees.sh $TMP/Contents/Resources/
@@ -18,10 +17,8 @@ cat > $TMP/Contents/Info.plist <<EOF
   <key>CFBundleIdentifier</key><string>local.claude-overlay</string>
   <key>CFBundleExecutable</key><string>ClaudeOverlay</string>
   <key>CFBundlePackageType</key><string>APPL</string>
-  <key>CFBundleShortVersionString</key><string>1.0</string>
+  <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
-  <key>ClaudeOverlayRepo</key><string>$REPO</string>
-  <key>ClaudeOverlayCommit</key><string>$COMMIT</string>
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
 </dict>
@@ -30,4 +27,4 @@ EOF
 codesign --force -s - $TMP
 rm -rf $APP
 mv $TMP $APP
-echo "Built $(pwd)/$APP"
+echo "Built $(pwd)/$APP ($VERSION)"

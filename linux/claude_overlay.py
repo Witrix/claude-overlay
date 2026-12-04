@@ -1,4 +1,7 @@
 #!/usr/bin/env python3
+import base64
+import hashlib
+import io
 import json
 import os
 import re
@@ -7,6 +10,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -19,7 +23,11 @@ CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", Path.home() / ".claude"))
 PROJECTS_DIR = CLAUDE_DIR / "projects"
 SESSIONS_DIR = CLAUDE_DIR / "sessions"
 REPO_DIR = Path(__file__).resolve().parent.parent
-STARTED_COMMIT = subprocess.run(["git", "-C", str(REPO_DIR), "rev-parse", "HEAD"], capture_output=True, text=True).stdout.strip()
+VERSION = "dev"
+UPDATE_REPO = "Witrix/claude-overlay"
+UPDATE_PUBLIC_KEY = "fMlBrVMV8y2LBfwMYPm1ChQGfmg6HfFxczQkEWa6e1c="
+UPDATE_ARCHIVE = "claude-overlay-linux.tar.gz"
+UPDATE_FILES = {"linux/claude_overlay.py": Path(__file__).resolve(), "clean-worktrees.sh": REPO_DIR / "clean-worktrees.sh"}
 AUTOSTART_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "autostart" / "claude-overlay.desktop"
 CONFIG_FILE = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "claude-overlay" / "config.json"
 
@@ -36,6 +44,153 @@ PLACEHOLDER_QUOTAS = [
     {"id": "seven_day", "label": "Semaine", "pct": -1, "resets_at": None},
 ]
 QUOTA_ORDER = ["five_hour", "seven_day", "seven_day_opus", "seven_day_sonnet", "seven_day_fable"]
+
+
+def is_newer(candidate, current):
+    a, b = ([int(x) if x.isdigit() else 0 for x in v.split(".")] for v in (candidate, current))
+    size = max(len(a), len(b))
+    return a + [0] * (size - len(a)) > b + [0] * (size - len(b))
+
+
+def ed25519_verify(public, message, signature):
+    p = 2**255 - 19
+    order = 2**252 + 27742317777372353535851937790883648493
+    d = -121665 * pow(121666, -1, p) % p
+
+    def add(P, Q):
+        a = (P[1] - P[0]) * (Q[1] - Q[0]) % p
+        b = (P[1] + P[0]) * (Q[1] + Q[0]) % p
+        c = 2 * P[3] * Q[3] * d % p
+        e = 2 * P[2] * Q[2] % p
+        return ((b - a) * (e - c) % p, (e + c) * (b + a) % p, (e - c) * (e + c) % p, (b - a) * (b + a) % p)
+
+    def mul(n, P):
+        Q = (0, 1, 1, 0)
+        while n:
+            if n & 1:
+                Q = add(Q, P)
+            P = add(P, P)
+            n >>= 1
+        return Q
+
+    def decode(raw):
+        y = int.from_bytes(raw, "little")
+        sign = y >> 255
+        y &= (1 << 255) - 1
+        if y >= p:
+            return None
+        x2 = (y * y - 1) * pow(d * y * y + 1, -1, p) % p
+        x = pow(x2, (p + 3) // 8, p)
+        if (x * x - x2) % p:
+            x = x * pow(2, (p - 1) // 4, p) % p
+        if (x * x - x2) % p or (x == 0 and sign):
+            return None
+        if x & 1 != sign:
+            x = p - x
+        return (x, y, 1, x * y % p)
+
+    if len(public) != 32 or len(signature) != 64:
+        return False
+    A, R = decode(public), decode(signature[:32])
+    s = int.from_bytes(signature[32:], "little")
+    if A is None or R is None or s >= order:
+        return False
+    h = int.from_bytes(hashlib.sha512(signature[:32] + public + message).digest(), "little") % order
+    left = mul(s, decode((4 * pow(5, -1, p) % p).to_bytes(32, "little")))
+    right = add(R, mul(h, A))
+    return (left[0] * right[2] - right[0] * left[2]) % p == 0 and (left[1] * right[2] - right[1] * left[2]) % p == 0
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+def github_get(url, accept, token):
+    headers = {"Accept": accept}
+    if token and url.startswith("https://api.github.com/"):
+        headers["Authorization"] = f"Bearer {token}"
+    try:
+        try:
+            with urllib.request.build_opener(NoRedirect).open(urllib.request.Request(url, headers=headers), timeout=30) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            location = e.headers.get("Location")
+            if e.code not in (301, 302, 303, 307, 308) or not location:
+                return e.code, b""
+            with urllib.request.urlopen(location, timeout=60) as r:
+                return r.status, r.read()
+    except urllib.error.HTTPError as e:
+        return e.code, b""
+    except (urllib.error.URLError, OSError, ValueError):
+        return 0, b""
+
+
+def github_token():
+    env = {**os.environ, "GIT_TERMINAL_PROMPT": "0", "GCM_INTERACTIVE": "never"}
+    try:
+        fill = subprocess.run(["git", "credential", "fill"], input="protocol=https\nhost=github.com\n\n",
+                              capture_output=True, text=True, env=env, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if fill.returncode != 0:
+        return None
+    return next((line[9:] for line in fill.stdout.splitlines() if line.startswith("password=")), None)
+
+
+def latest_release():
+    url = f"https://api.github.com/repos/{UPDATE_REPO}/releases/latest"
+    token = None
+    status, body = github_get(url, "application/vnd.github+json", None)
+    if status in (401, 403, 404):
+        token = github_token()
+        if token:
+            status, body = github_get(url, "application/vnd.github+json", token)
+    try:
+        o = json.loads(body) if status == 200 else None
+        tag = o["tag_name"] if o else None
+    except (ValueError, KeyError, TypeError):
+        tag = None
+    if not isinstance(tag, str):
+        if status == 0:
+            return None, None, "GitHub est injoignable."
+        if status == 404:
+            return None, None, "Aucune release trouvée : rien n'est publié, ou le repo est privé et git n'a pas d'identifiants GitHub."
+        return None, None, f"GitHub a répondu HTTP {status}."
+    assets = {a["name"]: a["url"] for a in o.get("assets") or [] if isinstance(a.get("name"), str) and isinstance(a.get("url"), str)}
+    return {"version": tag[1:] if tag.startswith("v") else tag, "notes": o.get("body") or "", "assets": assets}, token, ""
+
+
+def install_release(release, token):
+    assets = release["assets"]
+    if UPDATE_ARCHIVE not in assets or UPDATE_ARCHIVE + ".sig" not in assets:
+        return f"La release ne contient pas {UPDATE_ARCHIVE} et sa signature."
+    status, archive = github_get(assets[UPDATE_ARCHIVE], "application/octet-stream", token)
+    sig_status, sig = github_get(assets[UPDATE_ARCHIVE + ".sig"], "application/octet-stream", token)
+    if status != 200 or sig_status != 200:
+        return f"Téléchargement impossible (HTTP {status} / {sig_status})."
+    try:
+        signature = base64.b64decode(sig.strip(), validate=True)
+    except ValueError:
+        signature = b""
+    if not ed25519_verify(base64.b64decode(UPDATE_PUBLIC_KEY), archive, signature):
+        return "Signature invalide : mise à jour refusée."
+    try:
+        with tarfile.open(fileobj=io.BytesIO(archive), mode="r:gz") as tar:
+            files = {member: tar.extractfile(member).read() for member in UPDATE_FILES}
+    except (tarfile.TarError, KeyError, AttributeError, OSError):
+        return "Archive illisible."
+    if f'\nVERSION = "{release["version"]}"\n'.encode() not in files["linux/claude_overlay.py"]:
+        return "L'archive ne correspond pas à la version annoncée."
+    try:
+        for member, target in UPDATE_FILES.items():
+            tmp = target.with_name(target.name + ".new")
+            tmp.write_bytes(files[member])
+            tmp.chmod(0o755)
+            os.replace(tmp, target)
+    except OSError as e:
+        return str(e)
+    return None
 
 
 def parse_date(s):
@@ -625,6 +780,7 @@ def run_gui():
             self.quota_rows = []
             self.quota_error = None
             self.quota_updated = None
+            self.updating = False
             self.next_quota = 0
             self.quota_backoff = 0
             cached = self.config.get("quota_cache") or {}
@@ -741,7 +897,7 @@ def run_gui():
             entries = [("Afficher / masquer", self.toggle_visible)] if with_toggle else []
             entries += [("Réduire / déplier", self.toggle_collapsed),
                         ("Rafraîchir les quotas", self.refresh_quota),
-                        ("Mettre à jour depuis GitHub", self.update_from_github),
+                        ("Vérifier les mises à jour", self.update_from_github),
                         ("Lancer au démarrage", self.toggle_autostart, "check"),
                         None,
                         ("Derniers artifacts", arts_menu),
@@ -934,41 +1090,39 @@ def run_gui():
             dialog.run()
             dialog.destroy()
 
-        def git(self, *args):
-            return subprocess.run(["git", "-C", str(REPO_DIR), *args], capture_output=True, text=True)
-
         def update_from_github(self, *_, silent=False):
-            def work():
-                fetch = self.git("fetch", "--quiet")
-                log = self.git("log", "--oneline", "HEAD..@{upstream}")
-                ok = fetch.returncode == 0 and log.returncode == 0
-                output = (fetch.stdout + fetch.stderr + log.stderr)[-1500:]
-                GLib.idle_add(self.update_checked, ok, log.stdout.strip(), output, silent)
+            if self.updating or (silent and VERSION == "dev"):
+                return
+            self.updating = True
+            threading.Thread(target=lambda: GLib.idle_add(self.update_checked, *latest_release(), silent), daemon=True).start()
 
-            threading.Thread(target=work, daemon=True).start()
-
-        def update_checked(self, ok, incoming, output, silent):
-            if not ok:
+        def update_checked(self, release, token, error, silent):
+            self.updating = False
+            if release is None:
                 if not silent:
-                    self.show_message(Gtk.MessageType.ERROR, "Échec de la mise à jour", output)
+                    self.show_message(Gtk.MessageType.ERROR, "Échec de la mise à jour", error)
                 return False
-            if incoming:
-                dialog = Gtk.MessageDialog(transient_for=self.win, message_type=Gtk.MessageType.QUESTION,
-                                           buttons=Gtk.ButtonsType.OK_CANCEL, text="Mise à jour disponible")
-                dialog.format_secondary_text(f"Nouveaux commits sur GitHub :\n\n{incoming[:1500]}\n\nL'overlay sera relancé.")
-                answer = dialog.run()
-                dialog.destroy()
-                if answer != Gtk.ResponseType.OK:
-                    return False
-                merge = self.git("merge", "--ff-only", "@{upstream}")
-                if merge.returncode != 0:
-                    self.show_message(Gtk.MessageType.ERROR, "Échec de la mise à jour", (merge.stdout + merge.stderr)[-1500:])
-                    return False
-            if self.git("rev-parse", "HEAD").stdout.strip() != STARTED_COMMIT:
-                os.execv(sys.executable, [sys.executable, *sys.argv])
-            if not silent:
-                self.show_message(Gtk.MessageType.INFO, "Déjà à jour", "Aucune nouveauté sur GitHub.")
+            if not is_newer(release["version"], VERSION):
+                if not silent:
+                    self.show_message(Gtk.MessageType.INFO, "Déjà à jour", f"Version {VERSION}.")
+                return False
+            dialog = Gtk.MessageDialog(transient_for=self.win, message_type=Gtk.MessageType.QUESTION,
+                                       buttons=Gtk.ButtonsType.OK_CANCEL, text=f"Version {release['version']} disponible")
+            dialog.format_secondary_text(f"Version actuelle : {VERSION}\n\n{release['notes'][:1500]}\n\nL'overlay sera téléchargé, vérifié puis relancé.")
+            answer = dialog.run()
+            dialog.destroy()
+            if answer != Gtk.ResponseType.OK:
+                return False
+            self.updating = True
+            threading.Thread(target=lambda: GLib.idle_add(self.update_installed, install_release(release, token)), daemon=True).start()
             return False
+
+        def update_installed(self, error):
+            self.updating = False
+            if error:
+                self.show_message(Gtk.MessageType.ERROR, "Échec de la mise à jour", error)
+                return False
+            os.execv(sys.executable, [sys.executable, *sys.argv])
 
         def refresh_quota(self, *_):
             self.next_quota = 0
