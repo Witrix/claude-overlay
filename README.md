@@ -156,6 +156,16 @@ security delete-generic-password -s work-overlay-linear
 
 The key is only sent to `https://api.linear.app/graphql`.
 
+Other behaviours:
+
+- **Click a session** to bring its app to the front. VS Code opens the window of the session's
+  folder, and the session's own tab when it runs in the Claude extension; Terminal and other apps
+  are raised, not the exact tab.
+- **Quota notifications**: a notification with a sound when a quota crosses 80 %, then 95 %. macOS
+  shows them under "Script Editor"; allow its notifications in System Settings if none appear.
+- **Keep the display awake**: the **Garder l'écran allumé** button under the quotas runs
+  `caffeinate -d` until you click it again or quit the overlay.
+
 ### Routines
 
 A routine is a prompt that Claude Code runs for you, at a set time or when you click it: a morning
@@ -262,6 +272,10 @@ artifacts** and **Lancer un skill**, which work as on macOS (see above), with th
 - routines are read from the same `~/.config/work-overlay/routines.json`, and the menu's
   **Routines** list refreshes within a minute of an edit.
 
+The **Garder l'écran allumé** button under the quotas keeps the display awake until you click it
+again or quit the overlay. It asks the desktop through the `org.freedesktop.ScreenSaver` D-Bus
+service (GNOME, KDE, Xfce, Cinnamon, MATE); a desktop without that service shows an error.
+
 **Top bar**: when the AppIndicator library is installed, an icon shows the quotas next to it
 (`10% · 69%`) and holds the same menu, plus show/hide. Ubuntu shows it out of the box; on stock GNOME,
 install the "AppIndicator and KStatusNotifierItem Support" extension. KDE shows the icon and the menu
@@ -298,6 +312,8 @@ menu has the same entries as on Linux, with these differences:
   gentler signal for a console program.
 - A notification with a sound when a quota crosses 80 %, then 95 %. Windows shows it under
   "Python".
+- The **Garder l'écran allumé** button under the quotas keeps the display awake until you click it
+  again or quit the overlay (`SetThreadExecutionState`).
 - The Linear key goes in `%APPDATA%\work-overlay\config.json`, `"linear_api_key": "lin_api_…"`,
   or in the `LINEAR_API_KEY` environment variable.
 

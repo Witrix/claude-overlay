@@ -761,6 +761,7 @@ def quota_level(p):
 
 
 STATUS_LABELS = {"busy": "travaille", "idle": "en attente"}
+COMPACT_SESSIONS = 3
 
 
 def dump():
@@ -845,6 +846,12 @@ window { background-color: transparent; }
 .dot-agent { color: #0a84ff; }
 .warn { color: #ff9f0a; font-size: 10px; }
 .flat { background: none; border: none; box-shadow: none; padding: 0 4px; color: #eee; min-height: 0; min-width: 0; }
+.toggle { font-size: 14px; padding: 2px 9px; }
+.chip { background-color: rgba(255, 255, 255, 0.06); border-radius: 8px; padding: 4px 8px; }
+.stop { font-size: 8px; padding: 0 2px; }
+.pill { background: rgba(255, 255, 255, 0.08); border: none; box-shadow: none; border-radius: 12px; padding: 3px 10px;
+  color: #eee; font-size: 11px; min-height: 0; }
+.pill-on { background: rgba(255, 159, 10, 0.3); color: #ff9f0a; }
 progressbar trough { min-height: 5px; border-radius: 3px; background-color: rgba(255, 255, 255, 0.12); border: none; }
 progressbar progress { min-height: 5px; border-radius: 3px; border: none; }
 progressbar.low progress { background-color: #34c759; }
@@ -872,7 +879,7 @@ def run_gui():
             break
         except (ValueError, ImportError, AttributeError):
             continue
-    from gi.repository import Gdk, GLib, Gtk
+    from gi.repository import Gdk, Gio, GLib, Gtk
 
     icon_path = Path(__file__).resolve().parent.parent / "macos" / "icon" / "icon.png"
 
@@ -894,6 +901,8 @@ def run_gui():
                 self.quota_updated = cached["updated"]
                 self.next_quota = cached["updated"] + QUOTA_INTERVAL
             self.sessions = []
+            self.loading = True
+            self.quota_loading = False
             self.artifact_scanner = ArtifactScanner()
             self.artifacts = []
             self.linear = None
@@ -901,6 +910,7 @@ def run_gui():
             self.extras = []
             self.autostart_items = []
             self.extras_state = None
+            self.awake_cookie = None
 
             provider = Gtk.CssProvider()
             provider.load_from_data(CSS)
@@ -962,6 +972,7 @@ def run_gui():
 
             if not (self.indicator and self.config.get("hidden")):
                 self.win.show_all()
+            threading.Thread(target=self.first_scan, daemon=True).start()
             self.tick()
             self.update_from_github(silent=True)
             GLib.timeout_add(1500, self.tick)
@@ -1317,6 +1328,24 @@ def run_gui():
             self.save_config()
             self.render()
 
+        def toggle_awake(self, *_):
+            # The session bus drops the inhibition when this process exits.
+            def call(method, args, reply):
+                bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+                return bus.call_sync("org.freedesktop.ScreenSaver", "/org/freedesktop/ScreenSaver", "org.freedesktop.ScreenSaver",
+                                     method, args, reply, Gio.DBusCallFlags.NONE, 3000, None)
+
+            try:
+                if self.awake_cookie is None:
+                    args = GLib.Variant("(ss)", ("Work overlay", "Garder l'écran allumé"))
+                    self.awake_cookie = call("Inhibit", args, GLib.VariantType("(u)")).unpack()[0]
+                else:
+                    cookie, self.awake_cookie = self.awake_cookie, None
+                    call("UnInhibit", GLib.Variant("(u)", (cookie,)), None)
+            except GLib.Error as e:
+                self.show_message(Gtk.MessageType.ERROR, "Impossible de garder l'écran allumé", e.message)
+            self.render()
+
         def confirm_stop(self, s):
             dialog = Gtk.MessageDialog(
                 transient_for=self.win,
@@ -1392,9 +1421,30 @@ def run_gui():
                 self.quota_backoff = min(max(self.quota_backoff * 2, QUOTA_INTERVAL), 900)
                 self.next_quota = now + max(retry_after or 0, self.quota_backoff)
             self.quota_error = err
+            self.quota_loading = False
             self.update_indicator()
             self.render()
             return False
+
+        def first_scan(self):
+            now = time.time()
+            self.ledger.scan()
+            GLib.idle_add(self.first_scan_done, self.scanner.scan(self.ledger, now))
+
+        def first_scan_done(self, sessions):
+            self.sessions = sessions
+            self.loading = False
+            self.render()
+            return False
+
+        def loading_row(self, text):
+            line = Gtk.Box(spacing=6)
+            line.set_halign(Gtk.Align.CENTER)
+            spinner = Gtk.Spinner()
+            spinner.start()
+            line.pack_start(spinner, False, False, 0)
+            line.pack_start(self.label(text, "label", "dim", ellipsize=False), False, False, 0)
+            return line
 
         def tick(self):
             now = time.time()
@@ -1409,14 +1459,16 @@ def run_gui():
                 threading.Thread(target=extras, daemon=True).start()
             if now >= self.next_quota:
                 self.next_quota = now + 3600
+                self.quota_loading = True
 
                 def work():
                     rows, err, retry_after = self.quotas.fetch()
                     GLib.idle_add(self.quota_done, rows, err, retry_after)
 
                 threading.Thread(target=work, daemon=True).start()
-            self.ledger.scan()
-            self.sessions = self.scanner.scan(self.ledger, now)
+            if not self.loading:
+                self.ledger.scan()
+                self.sessions = self.scanner.scan(self.ledger, now)
             self.render()
             return True
 
@@ -1447,13 +1499,36 @@ def run_gui():
                 q = self.quota_rows[0]
                 header.pack_start(self.label(f"{q['pct']:.0f} %", "label", "bold", ellipsize=False), False, False, 0)
                 header.pack_start(self.label(f"· {len(busy)} actives", "label", "dim", ellipsize=False), False, False, 0)
+            if collapsed and self.awake_cookie is not None:
+                header.pack_start(self.label("☕", "warn", ellipsize=False), False, False, 0)
             toggle = Gtk.Button(label="▴" if not collapsed else "▾")
             toggle.get_style_context().add_class("flat")
+            toggle.get_style_context().add_class("toggle")
+            toggle.set_tooltip_text("Déplier" if collapsed else "Réduire")
             toggle.connect("clicked", self.toggle_collapsed)
             header.pack_end(toggle, False, False, 0)
-            totals = f"5h {fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {fmt_tokens(self.ledger.total(start_of_day))}"
+            totals = "" if self.loading else (
+                f"5h {fmt_tokens(self.ledger.total(now - 5 * 3600))} · jour {fmt_tokens(self.ledger.total(start_of_day))}")
             header.pack_end(self.label(totals, "small", "dim", ellipsize=False), False, False, 0)
             self.root.pack_start(header, False, False, 0)
+
+            if collapsed and self.loading:
+                self.root.pack_start(self.loading_row("Chargement des sessions…"), False, False, 0)
+            if collapsed and self.sessions:
+                for s in self.sessions[:COMPACT_SESSIONS]:
+                    line = self.session_line(s, now)
+                    line.get_style_context().add_class("chip")
+                    if s["title"]:
+                        line.set_tooltip_text(s["title"])
+                    self.root.pack_start(line, False, False, 0)
+                if len(self.sessions) > COMPACT_SESSIONS:
+                    extra = len(self.sessions) - COMPACT_SESSIONS
+                    more = Gtk.Button(label=f"+ {extra} session{'s' if extra > 1 else ''}")
+                    more.get_style_context().add_class("pill")
+                    more.set_halign(Gtk.Align.CENTER)
+                    more.set_tooltip_text("Déplier pour voir toutes les sessions")
+                    more.connect("clicked", self.toggle_collapsed)
+                    self.root.pack_start(more, False, False, 0)
 
             if not collapsed:
                 if self.quota_error:
@@ -1463,7 +1538,12 @@ def run_gui():
                     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
                     line = Gtk.Box(spacing=6)
                     line.pack_start(self.label(q["label"], "label", "bold", ellipsize=False), False, False, 0)
-                    line.pack_end(self.label(fmt_reset(q["resets_at"], now), "small", "dim", ellipsize=False), False, False, 0)
+                    if q["pct"] < 0 and self.quota_loading:
+                        spinner = Gtk.Spinner()
+                        spinner.start()
+                        line.pack_end(spinner, False, False, 0)
+                    else:
+                        line.pack_end(self.label(fmt_reset(q["resets_at"], now), "small", "dim", ellipsize=False), False, False, 0)
                     pct_text = "– %" if q["pct"] < 0 else f"{q['pct']:.0f} %"
                     line.pack_end(self.label(pct_text, "label", "bold", ellipsize=False), False, False, 0)
                     bar = Gtk.ProgressBar()
@@ -1472,7 +1552,19 @@ def run_gui():
                     box.pack_start(line, False, False, 0)
                     box.pack_start(bar, False, False, 0)
                     self.root.pack_start(box, False, False, 0)
-                if not self.sessions:
+                awake = self.awake_cookie is not None
+                pill = Gtk.Button(label="☕ Écran maintenu allumé" if awake else "☕ Garder l'écran allumé")
+                pill.get_style_context().add_class("pill")
+                if awake:
+                    pill.get_style_context().add_class("pill-on")
+                pill.set_halign(Gtk.Align.CENTER)
+                pill.set_tooltip_text("Ne plus empêcher la mise en veille de l'écran" if awake
+                                      else "Empêcher la mise en veille de l'écran tant que l'overlay tourne")
+                pill.connect("clicked", self.toggle_awake)
+                self.root.pack_start(pill, False, False, 0)
+                if self.loading:
+                    self.root.pack_start(self.loading_row("Chargement des sessions…"), False, False, 0)
+                elif not self.sessions:
                     self.root.pack_start(self.label("Aucune session Claude ouverte", "label", "dim"), False, False, 0)
                 for s in self.sessions:
                     self.root.pack_start(self.session_card(s, now), False, False, 0)
@@ -1481,9 +1573,7 @@ def run_gui():
             _, natural = self.win.get_preferred_size()
             self.win.resize(max(natural.width, 1), max(natural.height, 1))
 
-        def session_card(self, s, now):
-            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-            card.get_style_context().add_class("card")
+        def session_line(self, s, now):
             status_cls = {"busy": "dot-busy", "idle": "dot-idle"}.get(s["status"], "dot-other")
             line = Gtk.Box(spacing=6)
             line.pack_start(self.dot(status_cls), False, False, 0)
@@ -1491,12 +1581,19 @@ def run_gui():
             line.pack_start(self.label(STATUS_LABELS.get(s["status"], s["status"]), "small", status_cls, ellipsize=False), False, False, 0)
             stop = Gtk.Button(label="■")
             stop.get_style_context().add_class("flat")
+            stop.get_style_context().add_class("stop")
+            stop.set_valign(Gtk.Align.CENTER)
             stop.set_tooltip_text("Arrêter cette session")
             stop.connect("clicked", lambda *_: self.confirm_stop(s))
             line.pack_end(stop, False, False, 0)
             line.pack_end(self.label(fmt_age(s["updated"], now), "small", "dim", ellipsize=False), False, False, 0)
             line.pack_end(self.label(fmt_tokens(s["tokens5h"]), "small", "dim", ellipsize=False), False, False, 0)
-            card.pack_start(line, False, False, 0)
+            return line
+
+        def session_card(self, s, now):
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+            card.get_style_context().add_class("card")
+            card.pack_start(self.session_line(s, now), False, False, 0)
             if s["title"]:
                 card.pack_start(self.label(s["title"], "label", "dim"), False, False, 0)
             if s["activity"]:

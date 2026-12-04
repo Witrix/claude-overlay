@@ -145,6 +145,8 @@ struct SessionRow: Identifiable, Equatable {
     let pid: Int32
     let agents: [AgentRow]
     let cwd: String
+    let sessionId: String
+    let inExtension: Bool
 }
 
 struct QuotaRow: Identifiable, Equatable, Codable {
@@ -156,7 +158,9 @@ struct QuotaRow: Identifiable, Equatable, Codable {
 
 final class Store: ObservableObject {
     @Published var sessions: [SessionRow] = []
+    @Published var sessionsLoading = true
     @Published var quotas: [QuotaRow] = []
+    @Published var quotasLoading = false
     @Published var quotaError: String?
     @Published var quotaUpdated: Date?
     @Published var tokens5h = 0
@@ -165,7 +169,9 @@ final class Store: ObservableObject {
         didSet { UserDefaults.standard.set(collapsed, forKey: "collapsed") }
     }
     @Published var now = Date()
+    @Published var caffeinated = false
     var stopSession: ((SessionRow) -> Void)?
+    var toggleCaffeinate: (() -> Void)?
 }
 
 let isoFrac: ISO8601DateFormatter = {
@@ -383,7 +389,9 @@ final class SessionScanner {
                                    tokens5h: ledger.total(since: now.addingTimeInterval(-5 * 3600), session: sid),
                                    pid: Int32(pid),
                                    agents: agentRows,
-                                   cwd: cwd))
+                                   cwd: cwd,
+                                   sessionId: sid,
+                                   inExtension: o["entrypoint"] as? String == "claude-vscode"))
         }
         return rows.sorted {
             if ($0.status == "busy") != ($1.status == "busy") { return $0.status == "busy" }
@@ -770,12 +778,21 @@ func ownerApp(_ pid: pid_t) -> NSRunningApplication? {
     return nil
 }
 
-// ponytail: VS Code gets the window of the session's folder, other apps are only brought to front
-// (not the exact tab); per-terminal AppleScript by tty if that matters.
+// ponytail: VS Code gets the window of the session's folder, plus the session's own tab when it runs
+// in the Claude extension; other apps are only brought to front (not the exact tab), per-terminal
+// AppleScript by tty if that matters.
 func focusSession(_ s: SessionRow) {
     guard let app = ownerApp(s.pid) else { return }
-    if let bundle = app.bundleURL, app.bundleIdentifier?.hasPrefix("com.microsoft.VSCode") == true {
-        NSWorkspace.shared.open([URL(fileURLWithPath: s.cwd)], withApplicationAt: bundle, configuration: NSWorkspace.OpenConfiguration())
+    if let bundle = app.bundleURL, let id = app.bundleIdentifier, id.hasPrefix("com.microsoft.VSCode") {
+        let config = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.open([URL(fileURLWithPath: s.cwd)], withApplicationAt: bundle, configuration: config) { _, _ in
+            let scheme = id.hasSuffix("Insiders") ? "vscode-insiders" : "vscode"
+            guard s.inExtension, let link = URL(string: "\(scheme)://anthropic.claude-code/open?session=\(s.sessionId)") else { return }
+            // The link goes to whichever VS Code window is frontmost, so let the folder's window get there first.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                NSWorkspace.shared.open([link], withApplicationAt: bundle, configuration: config)
+            }
+        }
     } else {
         app.activate(options: [.activateAllWindows])
     }
@@ -871,16 +888,32 @@ struct PulseDot: View {
 let placeholderQuotas = [QuotaRow(id: "five_hour", label: "Session 5 h", pct: -1, resetsAt: nil),
                          QuotaRow(id: "seven_day", label: "Semaine", pct: -1, resetsAt: nil)]
 
+struct LoadingRow: View {
+    let text: String
+    var body: some View {
+        HStack(spacing: 6) {
+            ProgressView().controlSize(.small).scaleEffect(0.7).frame(width: 12, height: 12)
+            Text(text).font(.system(size: 11)).foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
 struct QuotaBar: View {
     let q: QuotaRow
     let now: Date
+    var loading = false
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
             HStack {
                 Text(q.label).font(.system(size: 11, weight: .medium))
                 Spacer()
                 Text(q.pct < 0 ? "– %" : "\(Int(q.pct.rounded())) %").font(.system(size: 11, weight: .semibold)).monospacedDigit()
-                Text(fmtReset(q.resetsAt, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+                if loading, q.pct < 0 {
+                    ProgressView().controlSize(.small).scaleEffect(0.6).frame(width: 12, height: 12)
+                } else {
+                    Text(fmtReset(q.resetsAt, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+                }
             }
             GeometryReader { g in
                 ZStack(alignment: .leading) {
@@ -895,26 +928,58 @@ struct QuotaBar: View {
     }
 }
 
+struct CaffeinateRow: View {
+    let on: Bool
+    let toggle: () -> Void
+    var body: some View {
+        HStack {
+            Spacer()
+            Button(action: toggle) {
+                HStack(spacing: 5) {
+                    Image(systemName: on ? "cup.and.saucer.fill" : "cup.and.saucer").font(.system(size: 11))
+                    Text(on ? "Écran maintenu allumé" : "Garder l'écran allumé").font(.system(size: 11, weight: .medium))
+                }
+                .padding(.horizontal, 8).padding(.vertical, 4)
+                .background(Capsule().fill(on ? Color.orange.opacity(0.3) : Color.white.opacity(0.08)))
+                .contentShape(Capsule())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(on ? Color.orange : Color.primary)
+            .help(on ? "Arrêter caffeinate -d" : "Lancer caffeinate -d (s'arrête avec l'overlay)")
+            Spacer()
+        }
+    }
+}
+
+struct SessionHeader: View {
+    let s: SessionRow
+    let now: Date
+    let onStop: (SessionRow) -> Void
+    var body: some View {
+        HStack(spacing: 6) {
+            PulseDot(color: statusColor(s.status), pulsing: s.status == "busy")
+            Text(s.project).font(.system(size: 12, weight: .semibold)).lineLimit(1)
+            Text(statusLabel(s.status)).font(.system(size: 10)).foregroundStyle(statusColor(s.status))
+            Spacer()
+            Text(fmtTokens(s.tokens5h)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+            Text(fmtAge(s.updated, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
+            Button { onStop(s) } label: {
+                Image(systemName: "stop.circle").font(.system(size: 12))
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.secondary)
+            .help("Arrêter cette session")
+        }
+    }
+}
+
 struct SessionView: View {
     let s: SessionRow
     let now: Date
     let onStop: (SessionRow) -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
-                PulseDot(color: statusColor(s.status), pulsing: s.status == "busy")
-                Text(s.project).font(.system(size: 12, weight: .semibold))
-                Text(statusLabel(s.status)).font(.system(size: 10)).foregroundStyle(statusColor(s.status))
-                Spacer()
-                Text(fmtTokens(s.tokens5h)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
-                Text(fmtAge(s.updated, now)).font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
-                Button { onStop(s) } label: {
-                    Image(systemName: "stop.circle").font(.system(size: 12))
-                }
-                .buttonStyle(.plain)
-                .foregroundStyle(.secondary)
-                .help("Arrêter cette session")
-            }
+            SessionHeader(s: s, now: now, onStop: onStop)
             if !s.title.isEmpty {
                 Text(s.title).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
             }
@@ -947,6 +1012,22 @@ struct SessionView: View {
     }
 }
 
+let compactSessions = 3
+
+struct SessionLine: View {
+    let s: SessionRow
+    let now: Date
+    let onStop: (SessionRow) -> Void
+    var body: some View {
+        SessionHeader(s: s, now: now, onStop: onStop)
+            .padding(.horizontal, 8).padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 8).fill(Color.white.opacity(0.06)))
+            .contentShape(Rectangle())
+            .onTapGesture { focusSession(s) }
+            .help(s.title.isEmpty ? "Cliquer pour afficher la fenêtre de cette session" : s.title)
+    }
+}
+
 struct OverlayView: View {
     @ObservedObject var store: Store
     var body: some View {
@@ -955,6 +1036,10 @@ struct OverlayView: View {
                 PulseDot(color: store.sessions.contains { $0.status == "busy" } ? .green : .gray,
                          pulsing: store.sessions.contains { $0.status == "busy" })
                 Text("Claude").font(.system(size: 13, weight: .bold))
+                if store.collapsed, store.caffeinated {
+                    Image(systemName: "cup.and.saucer.fill").font(.system(size: 10))
+                        .foregroundStyle(Color.orange)
+                }
                 if store.collapsed, let q = store.quotas.first {
                     Text("\(Int(q.pct.rounded())) %").font(.system(size: 11, weight: .semibold)).foregroundStyle(quotaColor(q.pct))
                     Text("· \(store.sessions.filter { $0.status == "busy" }.count) actives").font(.system(size: 11)).foregroundStyle(.secondary)
@@ -963,21 +1048,53 @@ struct OverlayView: View {
                 Text("5h \(fmtTokens(store.tokens5h)) · jour \(fmtTokens(store.tokensToday))")
                     .font(.system(size: 10)).foregroundStyle(.secondary).monospacedDigit()
                 Button { (NSApp.delegate as? AppDelegate)?.showMenu() } label: {
-                    Image(systemName: "ellipsis.circle").font(.system(size: 11, weight: .bold))
+                    Image(systemName: "ellipsis.circle").font(.system(size: 12, weight: .bold))
+                        .frame(width: 24, height: 24).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help("Menu")
                 Button { store.collapsed.toggle() } label: {
-                    Image(systemName: store.collapsed ? "chevron.down" : "chevron.up").font(.system(size: 10, weight: .bold))
+                    Image(systemName: store.collapsed ? "chevron.down" : "chevron.up").font(.system(size: 12, weight: .bold))
+                        .frame(width: 28, height: 24).contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .help(store.collapsed ? "Déplier" : "Réduire")
+            }
+            .padding(.vertical, -4)
+            .padding(.trailing, -6)
+            if store.collapsed, store.sessionsLoading {
+                LoadingRow(text: "Chargement des sessions…")
+            }
+            if store.collapsed, !store.sessions.isEmpty {
+                VStack(spacing: 4) {
+                    ForEach(store.sessions.prefix(compactSessions)) {
+                        SessionLine(s: $0, now: store.now, onStop: { store.stopSession?($0) })
+                    }
+                }
+                if store.sessions.count > compactSessions {
+                    let more = store.sessions.count - compactSessions
+                    Button { store.collapsed = false } label: {
+                        Text("+ \(more) session\(more > 1 ? "s" : "")")
+                            .font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                            .padding(.horizontal, 8).padding(.vertical, 4)
+                            .background(Capsule().fill(Color.white.opacity(0.06)))
+                            .contentShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help("Déplier pour voir toutes les sessions")
+                    .frame(maxWidth: .infinity)
+                }
             }
             if !store.collapsed {
                 if let err = store.quotaError {
                     Text(store.quotaUpdated.map { "Quota d'il y a \(fmtAge($0, store.now)) · \(err)" } ?? "Quota indisponible · \(err)")
                         .font(.system(size: 10)).foregroundStyle(.orange)
                 }
-                ForEach(store.quotas.isEmpty ? placeholderQuotas : store.quotas) { QuotaBar(q: $0, now: store.now) }
-                if store.sessions.isEmpty {
+                ForEach(store.quotas.isEmpty ? placeholderQuotas : store.quotas) { QuotaBar(q: $0, now: store.now, loading: store.quotasLoading) }
+                CaffeinateRow(on: store.caffeinated, toggle: { store.toggleCaffeinate?() })
+                if store.sessionsLoading {
+                    LoadingRow(text: "Chargement des sessions…")
+                } else if store.sessions.isEmpty {
                     Text("Aucune session Claude ouverte").font(.system(size: 11)).foregroundStyle(.secondary)
                 }
                 ForEach(store.sessions) { SessionView(s: $0, now: store.now, onStop: { store.stopSession?($0) }) }
@@ -1031,6 +1148,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var nextQuota = Date.distantPast
     var quotaBackoff: TimeInterval = 0
     let quotaInterval: TimeInterval = 300
+    var caffeinate: Process?
     var clickThroughItem: NSMenuItem!
     var updateItem: NSMenuItem!
     var loginItem: NSMenuItem!
@@ -1080,7 +1198,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusItem.menu = menu
 
         store.stopSession = { [weak self] in self?.confirmStop($0) }
+        store.toggleCaffeinate = { [weak self] in self?.toggleCaffeinate() }
         loadCachedQuotas()
+        relayout()
         tick()
         runUpdate(silent: true)
         Timer.scheduledTimer(withTimeInterval: 1.5, repeats: true) { [weak self] _ in self?.tick() }
@@ -1482,6 +1602,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         alert.runModal()
     }
 
+    func toggleCaffeinate() {
+        if let running = caffeinate {
+            caffeinate = nil
+            store.caffeinated = false
+            running.terminate()
+            return
+        }
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/bin/caffeinate")
+        p.arguments = ["-d", "-w", String(ProcessInfo.processInfo.processIdentifier)]
+        p.terminationHandler = { [weak self] ended in
+            DispatchQueue.main.async {
+                guard let self, self.caffeinate === ended else { return }
+                self.caffeinate = nil
+                self.store.caffeinated = false
+            }
+        }
+        guard (try? p.run()) != nil else { return }
+        caffeinate = p
+        store.caffeinated = true
+    }
+
     @objc func refreshQuota() {
         nextQuota = .distantPast
         tick()
@@ -1548,6 +1690,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         if now >= nextQuota {
             nextQuota = now.addingTimeInterval(3600)
+            store.quotasLoading = true
             queue.async {
                 self.quotas.fetch { rows, err, retryAfter in
                     DispatchQueue.main.async {
@@ -1562,6 +1705,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             self.nextQuota = Date().addingTimeInterval(max(retryAfter ?? 0, self.quotaBackoff))
                         }
                         self.store.quotaError = err
+                        self.store.quotasLoading = false
                         self.relayout()
                     }
                 }
@@ -1575,6 +1719,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async {
                 self.store.now = now
                 if self.store.sessions != sessions { self.store.sessions = sessions }
+                if self.store.sessionsLoading { self.store.sessionsLoading = false }
                 self.store.tokens5h = t5
                 self.store.tokensToday = today
                 self.relayout()
