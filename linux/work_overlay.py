@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from pathlib import Path
@@ -384,19 +385,96 @@ def issue_branch(linear_branch, title, labels):
     return ("fix/" if is_fix else "feat/") + linear_branch.split("/")[-1]
 
 
-def skill_script(repo, skill, args, branch, push, worktree):
+# Where a Claude session opens: a terminal (or herdr) runs the whole script; VS Code and the desktop
+# app only get the folder and the prompt, prefilled, so the model flags and the final push are not applied.
+LAUNCH_TARGETS = ["terminal", "vscode", "desktop", "herdr"]
+
+
+def launch_target_label(target):
+    return {"vscode": "VS Code", "desktop": tr("Claude (app de bureau)", "Claude (desktop app)"), "herdr": "herdr"}.get(target, "Terminal")
+
+
+def herdr_installed():
+    home = Path.home()
+    return bool(shutil.which("herdr") or shutil.which("herdr", path=os.pathsep.join(str(home / d) for d in (".local/bin", ".cargo/bin", "bin"))))
+
+
+def desktop_installed():
+    if sys.platform == "win32":
+        import winreg
+        try:
+            winreg.CloseKey(winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "claude"))
+            return True
+        except OSError:
+            return False
+    try:
+        return bool(subprocess.run(["xdg-mime", "query", "default", "x-scheme-handler/claude"], capture_output=True, text=True, timeout=5).stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def available_targets():
+    """The targets this machine can open: the terminal always, the others when their app is installed."""
+    found = {"terminal": True, "vscode": bool(shutil.which("code")), "desktop": desktop_installed(), "herdr": herdr_installed()}
+    return [t for t in LAUNCH_TARGETS if found[t]]
+
+
+def pick_target(*choices, available=LAUNCH_TARGETS):
+    return next((c for c in choices if c in available), "terminal")
+
+
+def launch_request(directory, prompt, branch="", worktree=False, push=False, flags=""):
+    return {"dir": directory, "prompt": prompt, "branch": branch, "worktree": worktree, "push": push, "flags": flags}
+
+
+def session_script(r, prep_only=False):
+    """prep_only: switch the branch or create the worktree, then print the folder Claude should open in."""
     q = shlex.quote
-    lines = ["#!/bin/bash", f"cd {q(repo)} || exit 1"]
-    if branch and worktree:
-        wt = q(repo + "-worktrees/" + branch.replace("/", "-"))
+    branch = r["branch"]
+    lines = ["#!/bin/bash", f"cd {q(r['dir'])} || exit 1"]
+    if branch and r["worktree"]:
+        wt = q(r["dir"] + "-worktrees/" + branch.replace("/", "-"))
         lines.append(f"[ -d {wt} ] || git worktree add {wt} {q(branch)} 2>/dev/null || git worktree add -b {q(branch)} {wt} || exit 1")
         lines.append(f"cd {wt} || exit 1")
     elif branch:
         lines.append(f"git switch {q(branch)} 2>/dev/null || git switch -c {q(branch)} || exit 1")
-    lines.append("claude " + q(f"/{skill} {args}".strip()))
-    if push and branch:
+    if prep_only:
+        return "\n".join(lines + ["pwd"]) + "\n"
+    lines.append("claude" + (" " + q(r["prompt"]) if r["prompt"] else "") + r["flags"])
+    if r["push"] and branch:
         lines.append(f"git push -u origin {q(branch)}")
     return "\n".join(lines) + "\n"
+
+
+def vscode_url(prompt):
+    return "vscode://anthropic.claude-code/open" + ("?prompt=" + urllib.parse.quote(prompt, safe="") if prompt else "")
+
+
+def desktop_url(directory, prompt):
+    return "claude://code/new?folder=" + urllib.parse.quote(directory, safe="") + ("&q=" + urllib.parse.quote(prompt, safe="") if prompt else "")
+
+
+def order_folders(repos, default_folder, last):
+    """The folder the dialogs preselect: the default folder when set, else the last one used."""
+    repos = list(repos)
+    if default_folder and os.path.isdir(default_folder):
+        return [default_folder] + [r for r in repos if r != default_folder]
+    if last in repos:
+        repos.remove(last)
+        repos.insert(0, last)
+    return repos
+
+
+def herdr_pane_id(text):
+    try:
+        return json.loads(text)["result"]["root_pane"]["pane_id"]
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def last_dir(out):
+    lines = [l for l in out.splitlines() if l.strip()]
+    return lines[-1].strip() if lines and os.path.isdir(lines[-1].strip()) else None
 
 
 def terminal_command(script, configured=None):
@@ -509,7 +587,8 @@ def parse_routines(text):
         return []
     return [{"name": r["name"], "at": r.get("at") or "", "days": [d.lower() for d in r.get("days") or []],
              "cwd": r.get("cwd") or "~", "prompt": r["prompt"], "ui": r.get("ui") or "", "allowed_tools": list(r.get("allowedTools") or []),
-             "model": r.get("model") or "", "effort": r.get("effort") or "", "permission_mode": r.get("permissionMode") or ""}
+             "model": r.get("model") or "", "effort": r.get("effort") or "", "permission_mode": r.get("permissionMode") or "",
+             "open": r.get("open") or ""}
             for r in data if isinstance(r, dict) and isinstance(r.get("name"), str) and isinstance(r.get("prompt"), str)] \
         if isinstance(data, list) else []
 
@@ -531,8 +610,8 @@ def routine_due(r, now, last_run):
     return now.hour * 60 + now.minute >= int(m.group(1)) * 60 + int(m.group(2))
 
 
-def claude_script(cwd, prompt, flags=""):
-    return f"#!/bin/bash\ncd {shlex.quote(os.path.expanduser(cwd))} || exit 1\nclaude {shlex.quote(prompt)}{flags}\n"
+def claude_request(cwd, prompt, flags=""):
+    return launch_request(os.path.expanduser(cwd), prompt, flags=flags)
 
 
 class Ledger:
@@ -905,8 +984,21 @@ def dump():
     assert not routine_due(morning, friday, "2026-12-04") and not routine_due(morning, datetime(2026, 12, 4, 7, 59), None)
     assert not routine_due(morning, saturday, None) and routine_due({**morning, "days": []}, saturday, None)
     assert not routine_due({**morning, "at": ""}, friday, None)
-    assert claude_script(morning["cwd"], morning["prompt"]) == f"#!/bin/bash\ncd {shlex.quote(os.path.expanduser('~/git'))} || exit 1\nclaude /morning-recap\n"
-    assert claude_script("/r", "x", model_flags({"model": "sonnet"})) == "#!/bin/bash\ncd /r || exit 1\nclaude x --model sonnet\n"
+    assert session_script(claude_request(morning["cwd"], morning["prompt"])) == f"#!/bin/bash\ncd {shlex.quote(os.path.expanduser('~/git'))} || exit 1\nclaude /morning-recap\n"
+    assert session_script(claude_request("/r", "x", model_flags({"model": "sonnet"}))) == "#!/bin/bash\ncd /r || exit 1\nclaude x --model sonnet\n"
+    assert session_script(launch_request("/r", "")) == "#!/bin/bash\ncd /r || exit 1\nclaude\n"
+    assert session_script(launch_request("/r", "x", "b", push=True), prep_only=True) == (
+        "#!/bin/bash\ncd /r || exit 1\ngit switch b 2>/dev/null || git switch -c b || exit 1\npwd\n")
+    assert vscode_url("/s a+b & c=é") == "vscode://anthropic.claude-code/open?prompt=%2Fs%20a%2Bb%20%26%20c%3D%C3%A9"
+    assert vscode_url("") == "vscode://anthropic.claude-code/open"
+    assert desktop_url("/r x", "hi") == "claude://code/new?folder=%2Fr%20x&q=hi"
+    assert order_folders(["/a", "/b", "/c"], "/", "/b") == ["/", "/a", "/b", "/c"]
+    assert order_folders(["/a", "/b"], "/gone-for-good", "/b") == ["/b", "/a"] and order_folders(["/a"], None, None) == ["/a"]
+    assert herdr_pane_id('{"id": "1", "result": {"root_pane": {"pane_id": "p_3"}}}') == "p_3" and herdr_pane_id("error") is None
+    assert pick_target("", "vscode") == "vscode" and pick_target("nope", None) == "terminal"
+    assert pick_target("herdr", available=["terminal", "vscode"]) == "terminal" and "terminal" in available_targets()
+    print("targets:", ", ".join(available_targets()))
+    assert parse_routines('[{"name": "a", "prompt": "p", "open": "herdr"}]')[0]["open"] == "herdr"
     assert permission_flag({"permission_mode": "auto"}) == " --permission-mode auto" and permission_flag({}) == ""
     assert choices_command({"cwd": "/r", "prompt": "it's", "allowed_tools": ["mcp__x"], "model": "haiku", "effort": "low"}) == (
         "cd /r && claude -p " + shlex.quote("it's" + CHOICES_INSTRUCTION) + " --output-format json --json-schema "
@@ -917,9 +1009,9 @@ def dump():
     assert valid_branch("feat/x-1") and not valid_branch("-f") and not valid_branch("a b") and not valid_branch("a;b")
     assert issue_branch("jane/eng-1-add-x", "Add x", ["Feature"]) == "feat/eng-1-add-x"
     assert issue_branch("jane/eng-2-crash", "Crash", ["Bug"]) == "fix/eng-2-crash"
-    assert skill_script("/r", "p:s", "", "b", True, False) == (
+    assert session_script(launch_request("/r", "/p:s", "b", False, True)) == (
         "#!/bin/bash\ncd /r || exit 1\ngit switch b 2>/dev/null || git switch -c b || exit 1\nclaude /p:s\ngit push -u origin b\n")
-    assert skill_script("/r", "s", "A-1; x", "feat/x", False, True) == (
+    assert session_script(launch_request("/r", "/s A-1; x", "feat/x", True, False)) == (
         "#!/bin/bash\ncd /r || exit 1\n[ -d /r-worktrees/feat-x ] || git worktree add /r-worktrees/feat-x feat/x 2>/dev/null"
         " || git worktree add -b feat/x /r-worktrees/feat-x || exit 1\ncd /r-worktrees/feat-x || exit 1\nclaude '/s A-1; x'\n")
     assert terminal_command("/tmp/a b.sh", "wezterm start --") == ["wezterm", "start", "--", "bash", "-c", "'/tmp/a b.sh'; exec bash"]
@@ -957,8 +1049,9 @@ window { background-color: transparent; }
 .toggle { font-size: 14px; padding: 2px 9px; }
 .chip { background-color: rgba(255, 255, 255, 0.06); border-radius: 8px; padding: 4px 8px; }
 .stop { font-size: 8px; padding: 0 2px; }
-.pill { background: rgba(255, 255, 255, 0.08); border: none; box-shadow: none; border-radius: 12px; padding: 3px 10px;
-  color: #eee; font-size: 11px; min-height: 0; }
+.pill { background: rgba(255, 255, 255, 0.08); border: none; box-shadow: none; border-radius: 14px; padding: 6px 10px;
+  color: #eee; font-size: 12px; min-height: 0; }
+.create { background: rgba(10, 132, 255, 0.85); color: #fff; border: none; box-shadow: none; border-radius: 14px; padding: 6px 10px; font-weight: bold; font-size: 12px; min-height: 0; }
 .pill-on { background: rgba(255, 159, 10, 0.3); color: #ff9f0a; }
 progressbar trough { min-height: 5px; border-radius: 3px; background-color: rgba(255, 255, 255, 0.12); border: none; }
 progressbar progress { min-height: 5px; border-radius: 3px; border: none; }
@@ -994,6 +1087,7 @@ def run_gui():
     class Overlay:
         def __init__(self):
             self.config = self.load_config()
+            self.targets = available_targets()
             set_language(self.config.get("language"))
             self.ledger = Ledger()
             self.scanner = SessionScanner()
@@ -1128,13 +1222,36 @@ def run_gui():
                 # after set_active, which also emits "activate"; later, as the handler replaces this menu
                 item.connect("activate", lambda _i, code=code: GLib.idle_add(self.pick_language, code))
                 languages.append(item)
+            targets = Gtk.Menu()
+            for target in self.targets:
+                item = Gtk.CheckMenuItem(label=launch_target_label(target))
+                item.set_draw_as_radio(True)
+                item.set_active(target == self.launch_target())
+                item.connect("activate", lambda _i, target=target: GLib.idle_add(self.pick_launch_target, target))
+                targets.append(item)
+            folders = Gtk.Menu()
+            folder = self.config.get("default_folder")
+            for label, action, on in ((tr("Le dernier utilisé", "The last one used"), self.clear_default_folder, not folder),
+                                      *(((folder.replace(str(Path.home()), "~", 1), None, True),) if folder else ()),
+                                      (tr("Choisir un dossier…", "Choose a folder…"), self.choose_default_folder, False)):
+                item = Gtk.CheckMenuItem(label=label)
+                item.set_draw_as_radio(True)
+                item.set_active(on)
+                if action:
+                    item.connect("activate", lambda _i, action=action: GLib.idle_add(action))
+                else:
+                    item.set_sensitive(False)
+                folders.append(item)
             entries = [(tr("Afficher / masquer", "Show / hide"), self.toggle_visible)] if with_toggle else []
             entries += [(tr("Réduire / déplier", "Collapse / expand"), self.toggle_collapsed),
                         (tr("Rafraîchir les quotas", "Refresh quotas"), self.refresh_quota),
                         (tr("Vérifier les mises à jour", "Check for updates"), self.update_from_github),
                         (tr("Lancer au démarrage", "Launch at login"), self.toggle_autostart, "check"),
                         (tr("Langue", "Language"), languages),
+                        (tr("Ouvrir les sessions dans", "Open sessions in"), targets),
+                        (tr("Dossier par défaut", "Default folder"), folders),
                         None,
+                        (tr("Nouvelle session…", "New session…"), lambda *_: self.session_dialog(None)),
                         (tr("Derniers artifacts", "Latest artifacts"), arts_menu),
                         (tr("Lancer un skill", "Run a skill"), skills_menu),
                         ("Worktrees…", self.manage_worktrees),
@@ -1163,13 +1280,33 @@ def run_gui():
             menu.show_all()
             return menu
 
-        def pick_language(self, code):
-            if code:
-                self.config["language"] = code
-            else:
-                self.config.pop("language", None)
+        def launch_target(self):
+            return pick_target(self.config.get("launch_target"), available=self.targets)
+
+        def pick_launch_target(self, target):
+            self.config["launch_target"] = target
             self.save_config()
-            set_language(code)
+            self.rebuild_menus()
+            return False
+
+        def clear_default_folder(self):
+            self.config.pop("default_folder", None)
+            self.save_config()
+            self.rebuild_menus()
+            return False
+
+        def choose_default_folder(self):
+            chooser = Gtk.FileChooserDialog(title=tr("Dossier par défaut", "Default folder"), transient_for=self.win, action=Gtk.FileChooserAction.SELECT_FOLDER)
+            chooser.add_buttons(tr("Annuler", "Cancel"), Gtk.ResponseType.CANCEL, tr("Choisir", "Choose"), Gtk.ResponseType.OK)
+            path = chooser.get_filename() if chooser.run() == Gtk.ResponseType.OK else None
+            chooser.destroy()
+            if path:
+                self.config["default_folder"] = path
+                self.save_config()
+            self.rebuild_menus()
+            return False
+
+        def rebuild_menus(self):
             self.extras, self.autostart_items, self.extras_state = [], [], None
             self.menu = self.build_menu(with_toggle=False)
             if self.indicator:
@@ -1177,6 +1314,15 @@ def run_gui():
             self.fill_extras()
             for _arts, _skills, routines_menu in self.extras:
                 self.fill_routines(routines_menu)
+
+        def pick_language(self, code):
+            if code:
+                self.config["language"] = code
+            else:
+                self.config.pop("language", None)
+            self.save_config()
+            set_language(code)
+            self.rebuild_menus()
             self.update_indicator()
             self.tick()
             return False
@@ -1204,7 +1350,7 @@ def run_gui():
                     sub = Gtk.Menu()
                     for name in names:
                         item = Gtk.MenuItem(label=name)
-                        item.connect("activate", lambda _i, skill=f"{plugin}:{name}": self.run_skill(skill))
+                        item.connect("activate", lambda _i, skill=f"{plugin}:{name}": self.session_dialog(skill))
                         sub.append(item)
                     parent = Gtk.MenuItem(label=plugin)
                     parent.set_submenu(sub)
@@ -1221,14 +1367,11 @@ def run_gui():
             self.run_due_routines()
             return False
 
-        def run_skill(self, skill):
-            repos = recent_projects()
-            last = self.config.get("skill_repo")
-            if last in repos:
-                repos.remove(last)
-                repos.insert(0, last)
+        def session_dialog(self, skill):
+            """A skill, or a new session when skill is None: then the text field holds an optional prompt."""
+            repos = order_folders(recent_projects(), self.config.get("default_folder"), self.config.get("skill_repo"))
             issues = self.linear or []
-            dialog = Gtk.Dialog(title=f"/{skill}", transient_for=self.win)
+            dialog = Gtk.Dialog(title=f"/{skill}" if skill else tr("Nouvelle session", "New session"), transient_for=self.win)
             dialog.add_buttons(tr("Annuler", "Cancel"), Gtk.ResponseType.CANCEL, tr("Lancer", "Run"), Gtk.ResponseType.OK)
             box = dialog.get_content_area()
             box.set_spacing(6)
@@ -1238,25 +1381,36 @@ def run_gui():
                 repo.append_text(r)
             repo.set_active(0)
             linear = Gtk.ComboBoxText()
-            linear.append_text(tr("Linear indisponible (linear_api_key dans config.json)", "Linear unavailable (linear_api_key in config.json)") if self.linear is None else tr("Aucune tâche Linear", "No Linear issue"))
+            unavailable = tr("Linear indisponible (linear_api_key dans config.json)", "Linear unavailable (linear_api_key in config.json)")
+            linear.append_text(unavailable if self.linear is None and skill else tr("Aucune tâche Linear", "No Linear issue"))
+            if self.linear is None and not skill:
+                linear.set_sensitive(False)
+                linear.set_tooltip_text(unavailable)
             for i in issues:
                 linear.append_text(f"{i['id']} — {shorten(i['title'], 50)}")
             linear.set_active(0)
-            args = Gtk.Entry(placeholder_text=tr("Arguments (optionnel)", "Arguments (optional)"))
+            args = Gtk.Entry(placeholder_text=tr("Arguments (optionnel)", "Arguments (optional)") if skill else tr("Prompt (optionnel)", "Prompt (optional)"))
             branch = Gtk.Entry(placeholder_text=tr("Branche (vide = branche courante)", "Branch (empty = current branch)"))
             linear.connect("changed", lambda c: c.get_active() > 0 and branch.set_text(issues[c.get_active() - 1]["branch"]))
             worktree = Gtk.CheckButton(label=tr("Worktree séparé pour la branche (dossier <repo>-worktrees)", "Separate worktree for the branch (<repo>-worktrees folder)"))
             worktree.set_active(True)
-            push = Gtk.CheckButton(label=tr("Pousser la branche quand Claude se termine", "Push the branch when Claude finishes"))
-            for w in (repo, linear, args, branch, worktree, push):
+            push = Gtk.CheckButton(label=tr("Pousser la branche quand Claude se termine (terminal, herdr)", "Push the branch when Claude finishes (terminal, herdr)"))
+            target = Gtk.ComboBoxText()
+            for t in self.targets:
+                target.append_text(tr("Ouvrir dans : ", "Open in: ") + launch_target_label(t))
+            target.set_active(self.targets.index(self.launch_target()))
+            for w in (repo, linear, args, branch, worktree, push, target):
                 box.add(w)
             dialog.show_all()
             ok = dialog.run() == Gtk.ResponseType.OK
             path = repo.get_active_text() if repo.get_active() < len(repos) else None
             picked = linear.get_active() - 1
-            all_args = " ".join(x for x in ([issues[picked]["id"]] if picked >= 0 else []) + [args.get_text().strip()] if x)
+            text = args.get_text().strip()
+            all_args = " ".join(x for x in ([issues[picked]["id"]] if picked >= 0 else []) + [text] if x)
+            prompt = f"/{skill} {all_args}".strip() if skill else text
             b = branch.get_text().strip()
             use_worktree, do_push = worktree.get_active(), push.get_active()
+            chosen_target = self.targets[max(0, target.get_active())]
             dialog.destroy()
             if not ok:
                 return
@@ -1272,7 +1426,55 @@ def run_gui():
                 return
             self.config["skill_repo"] = path
             self.save_config()
-            self.run_in_terminal(skill_script(path, skill, all_args, b, do_push, use_worktree))
+            self.launch([launch_request(path, prompt, b, use_worktree, do_push)], chosen_target)
+
+        def launch(self, requests, target):
+            if target == "terminal":
+                for r in requests:
+                    self.run_in_terminal(session_script(r))
+                return
+
+            def fail(title, text):
+                GLib.idle_add(self.show_message, Gtk.MessageType.ERROR, title, shorten(text, 300))
+
+            def work():
+                for i, r in enumerate(requests):
+                    try:
+                        if target == "herdr":
+                            script = self.write_script(session_script(r))
+                            created = subprocess.run(["bash", "-lc", f"herdr workspace create --cwd {shlex.quote(r['dir'])} "
+                                                      f"--label {shlex.quote(os.path.basename(r['dir']))} --focus"], capture_output=True, text=True)
+                            pane = herdr_pane_id(created.stdout)
+                            if not pane:
+                                return fail("herdr", created.stderr or created.stdout or tr("herdr introuvable", "herdr not found"))
+                            ran = subprocess.run(["bash", "-lc", f"herdr pane run {shlex.quote(pane)} {shlex.quote('bash ' + shlex.quote(script))}"],
+                                                 capture_output=True, text=True)
+                            if ran.returncode:
+                                fail("herdr", ran.stderr or ran.stdout)
+                            continue
+                        directory = r["dir"]
+                        if r["branch"]:
+                            prep = subprocess.run(["bash", "-lc", session_script(r, prep_only=True)], capture_output=True, text=True)
+                            directory = last_dir(prep.stdout) if prep.returncode == 0 else None
+                            if not directory:
+                                fail(tr("Lancement impossible", "Could not launch"), prep.stderr or prep.stdout)
+                                continue
+                        if target == "vscode":
+                            code = shutil.which("code")
+                            if not code:
+                                return fail(tr("VS Code introuvable", "VS Code not found"), tr("La commande code n'est pas dans le PATH.", "The code command is not on the PATH."))
+                            subprocess.Popen([code, directory])
+                            # ponytail: the extension's link goes to the frontmost VS Code window, so the folder's window gets a head start
+                            time.sleep(1.5)
+                            subprocess.Popen([code, "--open-url", vscode_url(r["prompt"])])
+                        else:
+                            subprocess.Popen(["xdg-open", desktop_url(directory, r["prompt"])])
+                        if i < len(requests) - 1:
+                            time.sleep(2.5)
+                    except OSError as e:
+                        return fail(tr("Lancement impossible", "Could not launch"), str(e))
+
+            threading.Thread(target=work, daemon=True).start()
 
         def fill_routines(self, menu):
             for child in menu.get_children():
@@ -1294,8 +1496,9 @@ def run_gui():
             menu.show_all()
 
         def start_routine(self, r):
+            target = pick_target(r["open"], self.config.get("launch_target"), available=self.targets)
             if r["ui"] != "choices":
-                self.run_in_terminal(claude_script(r["cwd"], r["prompt"], model_flags(r) + permission_flag(r)))
+                self.launch([claude_request(r["cwd"], r["prompt"], model_flags(r) + permission_flag(r))], target)
                 return
 
             def work():
@@ -1304,11 +1507,11 @@ def run_gui():
                     result = parse_choices(out)
                 except OSError as e:
                     result = (None, str(e))
-                GLib.idle_add(self.choices_done, r["name"], *result, permission_flag(r))
+                GLib.idle_add(self.choices_done, r["name"], *result, permission_flag(r), target)
 
             threading.Thread(target=work, daemon=True).start()
 
-        def choices_done(self, title, choices, error, flags=""):
+        def choices_done(self, title, choices, error, flags="", target="terminal"):
             if choices is None:
                 self.show_message(Gtk.MessageType.ERROR, tr(f"La routine {title} a échoué", f"Routine {title} failed"), error)
                 return False
@@ -1340,9 +1543,7 @@ def run_gui():
             chosen = [c for check, c in boxes if check.get_active()]
             dialog.destroy()
             if ok:
-                for c in chosen:
-                    for cwd, prompt in c["launch"]:
-                        self.run_in_terminal(claude_script(cwd, prompt, flags))
+                self.launch([claude_request(cwd, prompt, flags) for c in chosen for cwd, prompt in c["launch"]], target)
             return False
 
         def edit_routines(self, *_):
@@ -1420,11 +1621,15 @@ def run_gui():
             repos = sorted(set(recent_projects() + [r for r in [self.config.get("skill_repo")] if r]))
             self.run_in_terminal("#!/bin/bash\nbash " + " ".join(shlex.quote(str(x)) for x in [tool, *repos]) + "\n")
 
-        def run_in_terminal(self, text):
+        def write_script(self, text):
             fd, script = tempfile.mkstemp(prefix="work-overlay-", suffix=".sh")
             with os.fdopen(fd, "w") as f:
                 f.write(text)
             os.chmod(script, 0o700)
+            return script
+
+        def run_in_terminal(self, text):
+            script = self.write_script(text)
             command = terminal_command(script, self.config.get("terminal"))
             if not command:
                 self.show_message(Gtk.MessageType.ERROR, tr("Aucun terminal trouvé", "No terminal found"),
@@ -1697,12 +1902,19 @@ def run_gui():
                 pill.get_style_context().add_class("pill")
                 if awake:
                     pill.get_style_context().add_class("pill-on")
-                pill.set_halign(Gtk.Align.CENTER)
                 pill.set_tooltip_text(tr("Ne plus empêcher la mise en veille de l'écran", "Let the screen sleep again") if awake
                                       else tr("Empêcher la mise en veille de l'écran tant que l'overlay tourne",
                                               "Keep the screen from sleeping while the overlay runs"))
                 pill.connect("clicked", self.toggle_awake)
-                self.root.pack_start(pill, False, False, 0)
+                create = Gtk.Button(label="+ " + tr("Nouvelle session", "New session"))
+                create.get_style_context().add_class("create")
+                create.set_tooltip_text(tr("Ouvrir Claude Code dans un dossier", "Open Claude Code in a folder"))
+                create.connect("clicked", lambda *_: self.session_dialog(None))
+                actions = Gtk.Box(spacing=8, homogeneous=True)
+                for button in (create, pill):
+                    button.get_child().set_ellipsize(3)
+                    actions.pack_start(button, True, True, 0)
+                self.root.pack_start(actions, False, False, 0)
                 if self.loading:
                     self.root.pack_start(self.loading_row(tr("Chargement des sessions…", "Loading sessions…")), False, False, 0)
                 elif not self.sessions:
