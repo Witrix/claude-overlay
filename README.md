@@ -177,11 +177,6 @@ those two files change in your working copy.
 A build from the sources has the version `dev`: it does not check at launch, and the menu item
 offers the latest release.
 
-While this repository is private, the release API needs a GitHub token. When the anonymous request
-is refused, the app asks git for the credential it stores for `https://github.com`
-(`git credential fill`) and sends it to `api.github.com` only. Without one, the update fails with a
-message.
-
 To publish releases from a fork, create your own key pair with `swift release/sign.swift keygen`,
 put the public key in `updatePublicKey` (`macos/main.swift`) and `UPDATE_PUBLIC_KEY`
 (`linux/claude_overlay.py`), set `updateRepo` / `UPDATE_REPO`, and save the private key as the
